@@ -2,6 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
+use super::request_metrics;
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -2292,6 +2293,9 @@ impl Router {
             }
         };
         let is_http = matches!(pool, Some(crate::backend::WorkerPoolKind::Http));
+        if pool == Some(crate::backend::WorkerPoolKind::Grpc) {
+            request_metrics::disable();
+        }
         let raw_body = if is_http {
             raw_body
         } else {
@@ -2715,6 +2719,7 @@ impl Router {
                 let dispatch_span = decision_trace.as_ref().map_or_else(Span::none, |trace| {
                     trace.dispatch_span(KvDecisionStage::Regular)
                 });
+                request_metrics::worker(worker.as_ref());
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -4460,6 +4465,7 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
+        request_metrics::worker(worker.as_ref());
         let url = worker.endpoint_url(path);
 
         let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());
