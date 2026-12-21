@@ -1,6 +1,6 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
-use super::request_metrics::{self, Handoff, Stage};
+use super::request_metrics::{self, Handoff, Phase, Stage};
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
@@ -625,6 +625,7 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
+    request_metrics::phase(Phase::Prefill);
     let _prefill_stage = request_metrics::stage(Stage::PrefillDispatch);
     let outcome = async {
         let response =
@@ -658,6 +659,7 @@ async fn prefill(
         Ok(value)
     }
     .await;
+    request_metrics::phase(Phase::Routing);
     outcome
 }
 
@@ -994,6 +996,7 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                request_metrics::retrying();
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -1052,6 +1055,7 @@ pub(super) async fn execute(
         let d_started = Instant::now();
         RouterMetrics::record_pd_decode_request(d_metric);
         attempt.begin_decode();
+        request_metrics::phase(Phase::Decode);
         let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
         let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr)).await;
         drop(decode_stage);
@@ -1125,6 +1129,7 @@ pub(super) async fn execute(
         }
         Err(error) if route == PdPath::LocalAppend => {
             drop(local_permit);
+            request_metrics::retrying();
             dispatch = match completion.restart_pd_attempt() {
                 Some(d) => d,
                 None => return Some(Err("Cold retry resource recheck failed".into())),
@@ -1190,6 +1195,7 @@ pub(super) async fn execute(
                 RouterMetrics::record_pd_decode_request(d_metric);
                 // The first local attempt may have failed before decode began.
                 attempt.begin_decode();
+                request_metrics::phase(Phase::Decode);
                 let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
                 let response =
                     crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))

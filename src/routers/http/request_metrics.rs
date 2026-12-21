@@ -35,9 +35,33 @@ fn start_gauge(model: &str) -> (String, Gauge) {
     (model.to_owned(), gauge)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Queued,
+    Routing,
+    Prefill,
+    Decode,
+    Streaming,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Routing => "routing",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::Streaming => "streaming",
+        }
+    }
+}
+
 struct RequestState {
+    phase: Phase,
+    prefill_pending: bool,
     parallel_failure: Option<Handoff>,
     model: Option<(String, Gauge)>,
+    upstream_completed: bool,
     stream: bool,
     echo: bool,
     preprocess: Option<StageTimer>,
@@ -52,6 +76,25 @@ impl RequestState {
     fn release(&mut self) {
         if let Some((_, gauge)) = self.model.take() {
             gauge.decrement(1);
+        }
+    }
+
+    fn mark_upstream_completed(&mut self) {
+        self.upstream_completed = true;
+    }
+
+    fn finish_on_drop(&mut self) {
+        let cancelled = self.active() && !self.upstream_completed;
+        self.release();
+        if cancelled {
+            // When both P/D legs are outstanding, P gates the response
+            // and wins over D. Once P finishes, D owns the wait.
+            let stage = if self.prefill_pending {
+                Phase::Prefill
+            } else {
+                self.phase
+            };
+            counter!("vllm_router_requests_cancelled_total", "stage" => stage.label()).increment(1);
         }
     }
 }
@@ -162,6 +205,7 @@ pub(super) async fn admission_wait<T>(
     }
     let mut future = std::pin::pin!(future);
     let mut queued = false;
+    let mut previous_phase = Phase::Routing;
     poll_fn(|cx| {
         let result = future.as_mut().poll(cx);
         match &result {
@@ -170,8 +214,12 @@ pub(super) async fn admission_wait<T>(
                 if let Some(routing) = routing.as_deref_mut() {
                     routing.pause();
                 }
+                previous_phase = REQUEST
+                    .try_with(|request| std::mem::replace(&mut request.lock().phase, Phase::Queued))
+                    .unwrap_or(Phase::Routing);
             }
             Poll::Ready(_) if queued => {
+                phase(previous_phase);
                 if let Some(routing) = routing.as_deref_mut() {
                     routing.resume();
                 }
@@ -183,11 +231,13 @@ pub(super) async fn admission_wait<T>(
     .await
 }
 
-/// Start preprocessing after admission so queue time is excluded.
+/// Transition an admitted HTTP inference request from admission queueing into
+/// request preprocessing, decoupling `concurrency_limit_middleware` from metrics.
 pub(crate) async fn admitted(request: Request, next: Next) -> Response {
     let _ = REQUEST.try_with(|state| {
         let mut state = state.lock();
         if state.active() {
+            state.phase = Phase::Routing;
             state.preprocess = Some(StageTimer::new(Stage::Preprocess));
         }
     });
@@ -233,16 +283,22 @@ impl Handoff {
         counter!("vllm_router_pd_handoff_total", "result" => result).increment(1);
     }
 
+    /// Records a terminal P/D handoff outcome and marks `upstream_completed = true`
+    /// so dropping the request guard afterward does not attribute this upstream
+    /// outcome to client cancellation. Callers that retry after a failure must
+    /// reset completion state via [`retrying()`].
     pub(super) fn observed(self) {
         let _ = REQUEST.try_with(|request| {
-            let state = request.lock();
+            let mut state = request.lock();
             if state.active() {
+                state.mark_upstream_completed();
                 self.record();
             }
         });
     }
 
-    /// Classifies a non-success HTTP status and records it via [`Self::observed`].
+    /// Classifies a non-success HTTP status and records it via [`Self::observed`],
+    /// including marking the request upstream-completed.
     pub(super) fn http_failure(status: http::StatusCode) {
         if let Some(failure) = Self::from_status(status) {
             failure.observed();
@@ -321,6 +377,7 @@ impl ParallelHandoff {
         let _ = REQUEST.try_with(|request| {
             let mut state = request.lock();
             if state.active() {
+                state.mark_upstream_completed();
                 // Prefer the prefill failure if both legs fail.
                 if prefill || state.parallel_failure.is_none() {
                     state.parallel_failure = Some(failure);
@@ -346,6 +403,28 @@ impl Drop for ParallelHandoff {
             failure.record();
         }
     }
+}
+
+pub(super) fn phase(phase: Phase) {
+    let _ = REQUEST.try_with(|request| request.lock().phase = phase);
+}
+
+/// Record that upstream has already produced a terminal outcome so dropping
+/// the request guard will not attribute the request to client cancellation.
+pub(super) fn mark_upstream_completed() {
+    let _ = REQUEST.try_with(|request| request.lock().mark_upstream_completed());
+}
+
+pub(super) fn retrying() {
+    let _ = REQUEST.try_with(|request| {
+        let mut state = request.lock();
+        state.phase = Phase::Routing;
+        state.upstream_completed = false;
+    });
+}
+
+pub(super) fn prefill_pending(pending: bool) {
+    let _ = REQUEST.try_with(|request| request.lock().prefill_pending = pending);
 }
 
 pub(super) fn stream(stream: bool) {
@@ -474,8 +553,11 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
     let route = route_label(request.uri().path()).expect("measured route has a static label");
     let model = count_on_entry.then(|| start_gauge("unresolved"));
     let state = Arc::new(Mutex::new(RequestState {
+        phase: Phase::Queued,
+        prefill_pending: false,
         parallel_failure: None,
         model,
+        upstream_completed: false,
         stream: false,
         echo: false,
         preprocess: None,
@@ -500,9 +582,20 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
         if enabled && handoff_pending.is_some() && parts.status.is_success() {
             Handoff::Failed.record();
         }
+        guard.complete();
         return Response::from_parts(parts, body);
     }
 
+    // Error headers rule out client cancellation, but a passthrough error
+    // body can still be in flight. Keep the guard until the body terminates.
+    if !parts.status.is_success() {
+        guard.mark_upstream_completed();
+    } else if is_stream {
+        state.lock().phase = Phase::Streaming;
+    } else if body.size_hint().exact().is_some() {
+        // This non-streaming body already completed upstream.
+        guard.mark_upstream_completed();
+    }
     let content_type = parts
         .headers
         .get(http::header::CONTENT_TYPE)
@@ -538,6 +631,7 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
         if handoff_pending.is_some() && parts.status.is_success() {
             Handoff::Failed.record();
         }
+        guard.complete();
         return Response::from_parts(parts, body);
     }
     Response::from_parts(
@@ -558,9 +652,19 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
 
 struct RequestGuard(Arc<Mutex<RequestState>>);
 
+impl RequestGuard {
+    fn complete(self) {
+        self.mark_upstream_completed();
+    }
+
+    fn mark_upstream_completed(&self) {
+        self.0.lock().mark_upstream_completed();
+    }
+}
+
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.0.lock().release();
+        self.0.lock().finish_on_drop();
     }
 }
 
@@ -594,10 +698,20 @@ impl HttpBody for MeasuredBody {
                 consume_bytes(&mut this.remaining_bytes, bytes.len());
                 if let Some(observer) = &mut this.observer {
                     observer.observe(bytes, this.started, Instant::now());
+                    if observer.terminal() {
+                        if let Some(guard) = &this.guard {
+                            guard.mark_upstream_completed();
+                        }
+                    }
                 }
             }
             let failed = frame.as_ref().is_some_and(Result::is_err)
                 || this.evidence.as_ref().is_some_and(ProducerEvidence::failed);
+            if failed {
+                if let Some(guard) = &this.guard {
+                    guard.mark_upstream_completed();
+                }
+            }
             if frame.as_ref().is_none_or(Result::is_err)
                 || this.body.is_end_stream()
                 || this.remaining_bytes == Some(0)
@@ -623,7 +737,9 @@ impl HttpBody for MeasuredBody {
                         _ => {}
                     }
                 }
-                this.guard.take();
+                if let Some(guard) = this.guard.take() {
+                    guard.complete();
+                }
             }
         }
         result
@@ -646,6 +762,12 @@ impl Drop for MeasuredBody {
             && self.handoff_pending.take().is_some()
         {
             Handoff::Failed.record();
+        }
+        if self.body.is_end_stream() || self.evidence.as_ref().is_some_and(ProducerEvidence::failed)
+        {
+            if let Some(guard) = self.guard.take() {
+                guard.complete();
+            }
         }
     }
 }
@@ -750,6 +872,7 @@ mod tests {
                     }
                     let scrape = handle.render();
                     assert!(scrape.lines().any(|line| line == active(0)));
+                    assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
                 }
             })
         });
@@ -788,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_handoff_prefers_prefill() {
+    fn parallel_handoff_prefers_prefill_and_suppresses_cancellation() {
         let recorder = local_recorder();
         let handle = recorder.handle();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -798,8 +921,11 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             runtime.block_on(async {
                 let state = Arc::new(Mutex::new(RequestState {
+                    phase: Phase::Decode,
+                    prefill_pending: true,
                     parallel_failure: None,
                     model: Some(start_gauge("m")),
+                    upstream_completed: false,
                     stream: false,
                     echo: false,
                     preprocess: None,
@@ -821,6 +947,7 @@ mod tests {
                     .lines()
                     .any(|line| line == "vllm_router_pd_handoff_total{result=\"rejected\"} 1"));
                 assert!(!scrape.contains("result=\"timeout\""));
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
                 assert!(scrape
                     .lines()
                     .any(|line| line == "vllm_router_active_requests{model=\"m\"} 0"));
@@ -864,9 +991,100 @@ mod tests {
                 .map(|result| format!(r#"vllm_router_pd_handoff_total{{result="{result}"}} 1"#));
             assert_eq!(samples.next(), expected.as_deref(), "{path}");
             assert_eq!(samples.next(), None);
+            assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
             assert!(!scrape.contains("vllm_router_ttft_seconds"));
             assert!(!scrape.contains("vllm_router_input_tokens"));
         }
+    }
+
+    #[test]
+    fn admitted_layer_transitions_queued_to_routing_and_preprocess() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                // Dropping before `admitted` runs attributes cancellation to `queued`.
+                let (entered_tx, entered_rx) = oneshot::channel();
+                let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+                let blocking_limiter = move |req: Request, next: Next| {
+                    let entered_tx = entered_tx.clone();
+                    async move {
+                        let _ = entered_tx.lock().take().unwrap().send(());
+                        std::future::pending::<()>().await;
+                        next.run(req).await
+                    }
+                };
+                let app = Router::new()
+                    .route("/v1/completions", post(|| async { StatusCode::OK }))
+                    .route_layer(axum::middleware::from_fn(admitted))
+                    .route_layer(axum::middleware::from_fn(blocking_limiter))
+                    .route_layer(axum::middleware::from_fn(measure));
+                let task = tokio::spawn(
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    ),
+                );
+                entered_rx.await.unwrap();
+                assert!(!handle.render().contains("stage=\"preprocess\""));
+                task.abort();
+                let _ = task.await;
+                let scrape = handle.render();
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line
+                            == "vllm_router_requests_cancelled_total{stage=\"queued\"} 1")
+                );
+
+                // Passing `admitted` starts `preprocess` and shifts cancellation to `routing`.
+                let (ready_tx, ready_rx) = oneshot::channel();
+                let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+                let app = Router::new()
+                    .route(
+                        "/v1/completions",
+                        post(move || {
+                            let ready_tx = ready_tx.clone();
+                            async move {
+                                let _ = ready_tx.lock().take().unwrap().send(());
+                                std::future::pending::<StatusCode>().await
+                            }
+                        }),
+                    )
+                    .route_layer(axum::middleware::from_fn(admitted))
+                    .route_layer(axum::middleware::from_fn(measure));
+                let task = tokio::spawn(
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    ),
+                );
+                ready_rx.await.unwrap();
+                assert!(handle
+                    .render()
+                    .lines()
+                    .any(|line| line == "vllm_router_stage_requests{stage=\"preprocess\"} 1"));
+                task.abort();
+                let _ = task.await;
+                let scrape = handle.render();
+                assert!(scrape.lines().any(
+                    |line| line == "vllm_router_requests_cancelled_total{stage=\"routing\"} 1"
+                ));
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == "vllm_router_stage_requests{stage=\"preprocess\"} 0"));
+            })
+        });
     }
 
     #[test]
@@ -908,6 +1126,7 @@ mod tests {
                     .lines()
                     .any(|line| line == "vllm_router_stage_requests{stage=\"preprocess\"} 0"));
                 assert!(!scrape.contains("vllm_router_stage_duration_seconds"));
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
             })
         });
     }
@@ -1040,6 +1259,7 @@ mod tests {
                         .any(|line| line == r#"vllm_router_active_requests{model="unresolved"} 0"#),
                     "{scrape}"
                 );
+                assert!(!scrape.contains("vllm_router_requests_cancelled_total"), "{scrape}");
                 assert!(
                     scrape
                         .lines()

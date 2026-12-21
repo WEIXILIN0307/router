@@ -2,10 +2,13 @@
 
 #[path = "common/grpc_kv_fixture.rs"]
 mod kv_fixture;
+#[path = "common/metrics.rs"]
+mod metrics_test;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod test_pd_routing {
     use crate::kv_fixture::{KvPublisher, TOPIC};
+    use crate::metrics_test::{run_scenario, sample};
     use axum::{
         body::Body,
         extract::State,
@@ -182,6 +185,13 @@ mod test_pd_routing {
                 >()))
                 .unwrap(),
             "untagged" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            "invalid" => Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >()))
+                .unwrap(),
             "live" | "broken" => {
                 // Deliver headers first, then finish or abort the upstream body.
                 let broken = user == "broken";
@@ -408,6 +418,28 @@ mod test_pd_routing {
                     assert_eq!(take(), ["local"], "no retry after headers");
                     assert_eq!(decode.load(), 0);
                 }
+
+                // Only JSON 4xx errors keep the router reading diagnostics after headers.
+                run_scenario(async |metrics| {
+                    let request = axum::http::Request::post("/v1/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(completion("invalid").to_string()))
+                        .unwrap();
+                    let pending = tokio::spawn(app.clone().oneshot(request));
+                    metrics
+                        .wait("bypass error headers", |s| {
+                            sample(s, "pd_decode_requests_total", &[]) == 1.
+                        })
+                        .await;
+                    assert_eq!(take(), ["local"]);
+                    assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
+                    pending.abort();
+                    assert!(pending.await.unwrap_err().is_cancelled());
+                    let scrape = metrics.scrape();
+                    assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+                    assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 0.);
+                })
+                .await;
             }
         }
         server.abort();

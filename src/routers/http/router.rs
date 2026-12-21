@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use super::request_metrics::{self, ProducerEvidence, Stage};
+use super::request_metrics::{self, Phase, ProducerEvidence, Stage};
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -2732,6 +2732,7 @@ impl Router {
                 });
                 drop(routing_stage);
                 request_metrics::worker(worker.as_ref());
+                request_metrics::phase(Phase::Decode);
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -2780,6 +2781,7 @@ impl Router {
             |res, _attempt| is_retryable_status(res.status()),
             // on_backoff hook
             |delay, attempt| {
+                request_metrics::retrying();
                 RouterMetrics::record_retry(route);
                 RouterMetrics::record_retry_backoff_duration(delay, attempt);
             },
@@ -3146,6 +3148,9 @@ impl Router {
                 .as_ref()
                 .map(|c| c.dispatch().target_id.as_str()),
         );
+        if !status.is_success() {
+            request_metrics::mark_upstream_completed();
+        }
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
         if strip_usage
@@ -4509,6 +4514,7 @@ impl RouterTrait for Router {
         if request_metrics::active() {
             request_metrics::end_preprocess();
             drop(routing_stage);
+            request_metrics::phase(Phase::Decode);
         } else if let Some(stage) = routing_stage {
             stage.discard();
         }
@@ -4634,6 +4640,9 @@ impl RouterTrait for Router {
                             .map(|c| c.dispatch().target_id.as_str()),
                     )
                 });
+                if !status.is_success() {
+                    request_metrics::mark_upstream_completed();
+                }
                 // Keep the circuit breaker informed, as the typed path does:
                 // 2xx/4xx count as success, 5xx as worker failure.
                 let was_available = worker.is_available();

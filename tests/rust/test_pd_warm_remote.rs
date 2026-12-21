@@ -757,6 +757,7 @@ async fn cold_retry_counts_prefill_epoch_mismatch_once() {
             sample(&scrape, "pd_handoff_total", &[("result", "failed")]),
             1.0
         );
+        assert!(!scrape.contains("vllm_router_requests_cancelled_total"));
     })
     .await;
 }

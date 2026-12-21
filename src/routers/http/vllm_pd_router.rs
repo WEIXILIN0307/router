@@ -1,4 +1,4 @@
-use super::request_metrics::{self, Handoff, ParallelHandoff, Stage as MetricStage};
+use super::request_metrics::{self, Handoff, ParallelHandoff, Phase, Stage as MetricStage};
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -2382,6 +2382,7 @@ impl VllmPDRouter {
         }
         .await;
         attempt.finish_prefill();
+        request_metrics::prefill_pending(false);
         result
     }
 
@@ -2954,6 +2955,7 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        request_metrics::phase(Phase::Prefill);
         let prefill_stage = request_metrics::stage(MetricStage::PrefillDispatch);
         let prefill_response = async {
             otel_http::prepare_client_request(
@@ -2983,6 +2985,7 @@ impl VllmPDRouter {
         // Program permits cover successful Prefill body consumption, not Decode.
         drop(prefill_permit);
         drop(prefill_stage);
+        request_metrics::phase(Phase::Routing);
         let prefill_bytes = finished_prefill.inspect_err(|e| Handoff::http_failure(e.status()))?;
         let prefill_response_json: Value =
             serde_json::from_slice(&prefill_bytes).map_err(|_| {
@@ -3661,6 +3664,8 @@ impl VllmPDRouter {
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
         let handoff = ParallelHandoff::new();
+        request_metrics::phase(Phase::Decode);
+        request_metrics::prefill_pending(true);
         let prefill = prepare_stage(
             KvDecisionStage::Prefill,
             &prefill_url,

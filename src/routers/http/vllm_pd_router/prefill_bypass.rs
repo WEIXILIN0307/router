@@ -2,7 +2,7 @@
 
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
-use super::super::request_metrics;
+use super::super::request_metrics::{self, Phase};
 use super::{
     dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
@@ -245,11 +245,13 @@ impl VllmPDRouter {
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
+        // A local prefill on Decode has no remote prefill or P/D handoff.
+        request_metrics::phase(Phase::Decode);
         let _stage = request_metrics::stage(request_metrics::Stage::DecodeDispatch);
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
-        otel_http::prepare_client_request(
+        let response = otel_http::prepare_client_request(
             dp_utils::add_dp_rank_header(builder, rank),
             headers,
             ClientRequestOptions {
@@ -261,7 +263,12 @@ impl VllmPDRouter {
         )
         .with_error_description(pd_error_description)
         .send()
-        .await
+        .await;
+        // A tagged refusal resets this state when it retries through prefill.
+        if !response.as_ref().is_ok_and(|r| r.status().is_success()) {
+            request_metrics::mark_upstream_completed();
+        }
+        response
     }
 
     pub(super) async fn try_prefill_bypass(
@@ -446,6 +453,7 @@ impl VllmPDRouter {
             RouterMetrics::pd_bypass("refused").increment(1);
             let body = request.clone();
             let Some((prepared, _)) = grpc else {
+                request_metrics::retrying();
                 let retry = self.route_transparent(headers, path, &Method::POST, body);
                 return Some(SPLIT_RETRY.scope((), retry).await);
             };

@@ -81,6 +81,10 @@ impl Observer {
         }
     }
 
+    pub(super) fn terminal(&self) -> bool {
+        matches!(self, Self::Sse(sse) if sse.terminal || sse.failed)
+    }
+
     pub(super) fn failed(&self) -> bool {
         matches!(self, Self::Sse(sse) if sse.failed)
     }
