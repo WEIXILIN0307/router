@@ -397,10 +397,12 @@ mod test_pd_routing {
                         "{headers}"
                     );
                     assert!(!headers.contains("prefill_dispatch"));
+                    assert!(!headers.contains("vllm_router_pd_handoff_total"));
                     calls.release.notify_one();
                     let body = axum::body::to_bytes(response.into_body(), 4096).await;
                     assert_eq!(body.is_err(), user == "broken");
                     let metrics = recorder.handle().render();
+                    assert!(!metrics.contains("vllm_router_pd_handoff_total"));
                     assert_eq!(metrics.contains(&outcome("stream_failed")), body.is_err());
                     assert_eq!(metrics.contains(&outcome("accepted")), user == "live");
                     assert_eq!(take(), ["local"], "no retry after headers");

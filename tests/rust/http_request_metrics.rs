@@ -129,7 +129,7 @@ async fn router_with_queue(
         AppContext::new(
             config.clone(),
             reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(config.request_timeout_secs))
                 .build()
                 .unwrap(),
             config.max_concurrent_requests,
@@ -160,6 +160,7 @@ fn config(mode: RoutingMode) -> RouterConfig {
         mode,
         policy: PolicyConfig::RoundRobin,
         worker_startup_timeout_secs: 5,
+        request_timeout_secs: 20,
         retry: vllm_router_rs::config::RetryConfig {
             max_retries: 2,
             initial_backoff_ms: 1,
@@ -497,15 +498,19 @@ fn completion_reply() -> Response {
         .into_response()
 }
 
-fn prefill_reply() -> Response {
-    Json(json!({
-        "choices":[{"text":"p"}],
-        "kv_transfer_params":{
-            "transfer_mode":"push","do_remote_prefill":true,
-            "remote_engine_id":"mock-P","remote_host":"127.0.0.1","remote_port":1234,"tp_size":1
-        }
-    }))
-    .into_response()
+fn prefill_reply(path: &str) -> Response {
+    let mut reply = match path {
+        COMPLETIONS => json!({"choices":[{"text":"p"}]}),
+        CHAT => json!({"choices":[{"message":{"role":"assistant","content":"p"}}]}),
+        RESPONSES => json!({}), // KV-only acknowledgement
+        "/generate" => json!({"text":"p"}),
+        _ => unreachable!(),
+    };
+    reply["kv_transfer_params"] = json!({
+        "transfer_mode":"push","do_remote_prefill":true,
+        "remote_engine_id":"mock-P","remote_host":"127.0.0.1","remote_port":1234,"tp_size":1
+    });
+    Json(reply).into_response()
 }
 
 fn pd_mode(prefill: &Worker, decode: &Worker) -> RoutingMode {
@@ -516,6 +521,112 @@ fn pd_mode(prefill: &Worker, decode: &Worker) -> RoutingMode {
         decode_policy: None,
         discovery_address: None,
     }
+}
+
+#[tokio::test]
+async fn mooncake_counts_only_the_first_failed_leg() {
+    run_scenario(async |metrics| {
+        let mut prefill = Worker::start().await;
+        let mut decode = Worker::start().await;
+        let mut cfg = config(pd_mode(&prefill, &decode));
+        cfg.kv_connector = KvConnector::Mooncake;
+        let RoutingMode::VllmPrefillDecode { prefill_urls, .. } = &mut cfg.mode else {
+            unreachable!()
+        };
+        prefill_urls[0].1 = reqwest::Url::parse(&prefill.server.url).unwrap().port();
+        let router = router(cfg).await;
+        for (i, fail_prefill) in [true, false].into_iter().enumerate() {
+            let request = post(
+                &router,
+                COMPLETIONS,
+                json!({"model":"test-model","prompt":"hi"}),
+            );
+            let (p, d) = tokio::join!(prefill.call(), decode.call());
+            let (first, draining) = if fail_prefill { (p, d) } else { (d, p) };
+            first
+                .respond
+                .send(StatusCode::BAD_REQUEST.into_response())
+                .unwrap();
+            assert_eq!(request.await.unwrap().status(), StatusCode::BAD_REQUEST);
+            draining
+                .respond
+                .send(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                .unwrap();
+            let scrape = metrics
+                .wait("peer dispatch to finish", |s| {
+                    sample(s, "stage_requests", &[]) == 0.
+                })
+                .await;
+            assert_eq!(
+                sample(&scrape, "pd_handoff_total", &[("result", "rejected")]),
+                (i + 1) as f64
+            );
+            assert_eq!(sample(&scrape, "pd_handoff_total", &[]), (i + 1) as f64);
+        }
+
+        // A malformed 200 from Prefill fails before the draining Decode returns.
+        let request = post(
+            &router,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hi"}),
+        );
+        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        p.respond.send("{".into_response()).unwrap();
+        assert_eq!(
+            request.await.unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        d.respond
+            .send(StatusCode::GATEWAY_TIMEOUT.into_response())
+            .unwrap();
+        let scrape = metrics
+            .wait("decode drain", |s| sample(s, "stage_requests", &[]) == 0.)
+            .await;
+        assert_eq!(
+            sample(&scrape, "pd_handoff_total", &[("result", "failed")]),
+            1.
+        );
+        assert_eq!(sample(&scrape, "pd_handoff_total", &[]), 3.);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn decode_stream_timeout_after_headers_counts_once() {
+    run_scenario(async |metrics| {
+        let mut prefill = Worker::start().await;
+        let mut decode = Worker::start().await;
+        let mut cfg = config(pd_mode(&prefill, &decode));
+        cfg.kv_connector = KvConnector::Nixl;
+        cfg.request_timeout_secs = 2;
+        let router = router(cfg).await;
+        let request = post(
+            &router,
+            COMPLETIONS,
+            json!({"model":"test-model","prompt":"hi","stream":true}),
+        );
+        prefill
+            .call()
+            .await
+            .respond
+            .send(prefill_reply(COMPLETIONS))
+            .unwrap();
+        let tx = stream_reply(decode.call().await);
+        let mut response = request.await.unwrap().error_for_status().unwrap();
+        let event = "data: {\"choices\":[{\"index\":0,\"text\":\"ok\"}]}\n\n";
+        send(&tx, event).await;
+        read_until(&mut response, event).await;
+        // Keep Decode open until the router's upstream deadline expires.
+        assert!(response.bytes().await.is_err());
+        let scrape = metrics.scrape();
+        assert_eq!(
+            sample(&scrape, "pd_handoff_total", &[("result", "timeout")]),
+            1.
+        );
+        assert_eq!(sample(&scrape, "pd_handoff_total", &[]), 1.);
+        assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+    })
+    .await;
 }
 
 async fn pd(metrics: &Metrics) {
@@ -541,7 +652,7 @@ async fn pd(metrics: &Metrics) {
         0.
     );
     assert!(decode.calls.try_recv().is_err());
-    p.respond.send(prefill_reply()).unwrap();
+    p.respond.send(prefill_reply(COMPLETIONS)).unwrap();
     let d = decode.call().await;
     assert!(d.request["kv_transfer_params"].is_object());
     d.respond.send(completion_reply()).unwrap();
@@ -554,6 +665,7 @@ async fn pd(metrics: &Metrics) {
         .await
         .unwrap();
     let scrape = metrics.scrape();
+    assert_eq!(sample(&scrape, "pd_handoff_total", &[("result", "ok")]), 1.);
     assert_eq!(
         sample(
             &scrape,
@@ -580,7 +692,7 @@ async fn pd(metrics: &Metrics) {
         1.
     );
     assert_eq!(sample(&scrape, "stage_requests", &[("stage", "route")]), 0.);
-    p.respond.send(prefill_reply()).unwrap();
+    p.respond.send(prefill_reply(COMPLETIONS)).unwrap();
     let tx = stream_reply(d);
     let response = request.await.unwrap().error_for_status().unwrap();
     send(
@@ -591,11 +703,113 @@ async fn pd(metrics: &Metrics) {
     drop(tx);
     response.bytes().await.unwrap();
     let scrape = metrics.scrape();
+    assert_eq!(sample(&scrape, "pd_handoff_total", &[("result", "ok")]), 2.);
     assert_eq!(
         sample(&scrape, "ttft_seconds_count", &[("route", COMPLETIONS)]),
         1.
     );
     assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
+
+    // Unobserved payloads settle on clean, non-empty EOF without token samples.
+    for (path, body, reply) in [
+        (
+            "/generate",
+            json!({"text":"hi","sampling_params":{"max_new_tokens":4}}),
+            Json(json!({"text":"ok"})).into_response(),
+        ),
+        (COMPLETIONS, request_body(), "passthrough".into_response()),
+    ] {
+        let before = metrics.scrape();
+        let request = post(&router, path, body);
+        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        p.respond.send(prefill_reply(path)).unwrap();
+        d.respond.send(reply).unwrap();
+        let response = request.await.unwrap().error_for_status().unwrap();
+        if path == COMPLETIONS {
+            assert_eq!(
+                response.headers()[CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(response.text().await.unwrap(), "passthrough");
+        } else {
+            response.bytes().await.unwrap();
+        }
+        let after = metrics.scrape();
+        let ok = [("result", "ok")];
+        assert_eq!(
+            sample(&after, "pd_handoff_total", &ok),
+            sample(&before, "pd_handoff_total", &ok) + 1.
+        );
+        for key in ["input_tokens_count", "output_tokens_count"] {
+            assert_eq!(sample(&after, key, &[]), sample(&before, key, &[]));
+        }
+        assert_eq!(sample(&after, "active_requests", &[]), 0.);
+    }
+
+    // Each unsuccessful response has a single handoff outcome.
+    for (status, result) in [
+        (StatusCode::BAD_REQUEST, "rejected"),
+        (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    ] {
+        let request = post(&router, COMPLETIONS, request_body());
+        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        p.respond.send(prefill_reply(COMPLETIONS)).unwrap();
+        d.respond.send(status.into_response()).unwrap();
+        request.await.unwrap().bytes().await.unwrap();
+        let scrape = metrics.scrape();
+        assert_eq!(
+            sample(&scrape, "pd_handoff_total", &[("result", result)]),
+            1.
+        );
+        assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+    }
+
+    // A Responses prefill may return only KV metadata. Decode still needs a terminal status.
+    let responses = json!({"model":"test-model","input":"hi","stream":false});
+    let chat =
+        json!({"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":false});
+    let usage = json!({"prompt_tokens":6,"completion_tokens":2});
+    let tokens = json!({"input_tokens":6,"output_tokens":2});
+    for (path, body, reply, success) in [
+        (
+            RESPONSES,
+            responses.clone(),
+            json!({"status":"completed","usage":tokens}),
+            true,
+        ),
+        (RESPONSES, responses, json!({"usage":tokens}), false),
+        (
+            COMPLETIONS,
+            request_body(),
+            json!({"choices":[],"usage":usage}),
+            false,
+        ),
+        (CHAT, chat, json!({"usage":usage}), false),
+    ] {
+        let before = metrics.scrape();
+        let request = post(&router, path, body);
+        let (p, d) = tokio::join!(prefill.call(), decode.call());
+        p.respond.send(prefill_reply(path)).unwrap();
+        d.respond.send(Json(reply.clone()).into_response()).unwrap();
+        let response = request.await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.json::<Value>().await.unwrap(), reply);
+        let after = metrics.scrape();
+        for (result, counted) in [("ok", success), ("failed", !success)] {
+            let labels = [("result", result)];
+            assert_eq!(
+                sample(&after, "pd_handoff_total", &labels),
+                sample(&before, "pd_handoff_total", &labels) + f64::from(counted),
+                "{path} {reply} {result}"
+            );
+        }
+        for key in ["input_tokens_count", "output_tokens_count"] {
+            assert_eq!(
+                sample(&after, key, &[]),
+                sample(&before, key, &[]) + f64::from(success)
+            );
+        }
+    }
 }
 
 async fn program_queue_pauses_route_stage(metrics: &Metrics) {
@@ -626,7 +840,12 @@ async fn program_queue_pauses_route_stage(metrics: &Metrics) {
     };
 
     let first = post(&router, COMPLETIONS, body("holding-capacity"));
-    prefill.call().await.respond.send(prefill_reply()).unwrap();
+    prefill
+        .call()
+        .await
+        .respond
+        .send(prefill_reply(COMPLETIONS))
+        .unwrap();
     let first_decode = decode.call().await;
 
     let second = post(&router, COMPLETIONS, body("queued-program"));
@@ -807,7 +1026,7 @@ async fn chat_and_responses_ttft_and_usage() {
 }
 
 #[tokio::test]
-async fn pd_dispatch_stages() {
+async fn pd_stages_and_handoff_outcomes() {
     run_scenario(pd).await;
 }
 
