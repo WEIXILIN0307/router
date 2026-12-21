@@ -18,11 +18,13 @@ mod test_pd_routing {
     use serde_json::{json, Value};
     use std::{sync::Arc, time::Duration};
     use tokio::{task::JoinHandle, time::Instant};
+    use tower::ServiceExt;
     use vllm_router_rs::config::{
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
     use vllm_router_rs::core::BasicWorker;
     use vllm_router_rs::routers::{RouterFactory, RouterTrait};
+    use vllm_router_rs::server::{build_app, AppState};
     use vllm_router_rs::server::{
         AppContext, PdPrefillBypassConfig, PdPrefillBypassPolicy as Policy,
     };
@@ -263,6 +265,7 @@ mod test_pd_routing {
         };
         let feature = config.prepare(&context.router_config).unwrap().unwrap();
         feature.install(router.as_ref()).unwrap();
+        let router: Arc<dyn RouterTrait> = Arc::from(router);
         let registry = &context.worker_registry;
         let send = |body| router.route_transparent(None, "/v1/completions", &Method::POST, body);
         let take = || std::mem::take(&mut *calls.stages.lock());
@@ -357,6 +360,18 @@ mod test_pd_routing {
                 caps.lock()["nixl_pull_local_prefill"] = json!(true);
                 wait_for("warm", &["local"]).await;
             } else {
+                let app = build_app(
+                    Arc::new(AppState {
+                        router: router.clone(),
+                        context: context.clone(),
+                        concurrency_queue_tx: None,
+                        router_manager: None,
+                    }),
+                    1024 * 1024,
+                    vec![],
+                    vec![],
+                    false,
+                );
                 let metric = "vllm_router_pd_prefill_bypass_total";
                 let outcome = |result: &str| format!(r#"{metric}{{result="{result}"}} 1"#);
                 for (stream, user) in [(true, "live"), (true, "broken"), (false, "broken")] {
@@ -365,11 +380,23 @@ mod test_pd_routing {
                     let _guard = metrics::set_default_local_recorder(&recorder);
                     let mut request = completion(user);
                     request["stream"] = json!(stream);
-                    let response = send(request).await;
+                    let request = axum::http::Request::post("/v1/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap();
+                    let response = app.clone().oneshot(request).await.unwrap();
                     assert_eq!(response.status(), StatusCode::OK);
                     assert!(!response.headers().contains_key("content-length"));
                     assert_eq!(decode.load(), 1);
-                    assert!(!recorder.handle().render().contains(&outcome("accepted")));
+                    let headers = recorder.handle().render();
+                    assert!(!headers.contains(&outcome("accepted")));
+                    assert!(
+                        headers.contains(
+                            r#"vllm_router_stage_duration_seconds_count{stage="decode_dispatch"} 1"#
+                        ),
+                        "{headers}"
+                    );
+                    assert!(!headers.contains("prefill_dispatch"));
                     calls.release.notify_one();
                     let body = axum::body::to_bytes(response.into_body(), 4096).await;
                     assert_eq!(body.is_err(), user == "broken");

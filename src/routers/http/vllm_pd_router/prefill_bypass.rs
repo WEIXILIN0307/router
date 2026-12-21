@@ -2,6 +2,7 @@
 
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
+use super::super::request_metrics;
 use super::{
     dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
@@ -244,6 +245,7 @@ impl VllmPDRouter {
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
+        let _stage = request_metrics::stage(request_metrics::Stage::DecodeDispatch);
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);

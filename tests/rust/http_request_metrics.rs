@@ -400,61 +400,139 @@ fn pd_mode(prefill: &Worker, decode: &Worker) -> RoutingMode {
     }
 }
 
-#[tokio::test]
-async fn parallel_dispatch_counts_one_request() {
-    run_scenario(async |metrics| {
-        let mut prefill = Worker::start().await;
-        let mut decode = Worker::start().await;
-        let mut cfg = config(pd_mode(&prefill, &decode));
-        cfg.kv_connector = KvConnector::Nixl;
-        let router = router(cfg).await;
-        let request_body = || json!({"model":"test-model","prompt":"hi","stream":false});
+async fn pd(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let mut cfg = config(pd_mode(&prefill, &decode));
+    cfg.kv_connector = KvConnector::Nixl;
+    let router = router(cfg).await;
+    let request_body = || json!({"model":"test-model","prompt":"hi","stream":false});
 
-        // NIXL learns the push identity from a serial prefill before it can overlap both legs.
-        let request = post(&router, COMPLETIONS, request_body());
-        let p = prefill.call().await;
-        assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
-        assert!(decode.calls.try_recv().is_err());
-        p.respond.send(prefill_reply()).unwrap();
-        let d = decode.call().await;
-        assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
-        d.respond.send(completion_reply()).unwrap();
-        request
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        metrics
-            .wait("serial P/D response", |s| {
-                sample(s, "active_requests", &[]) == 0.
-            })
-            .await;
+    // Serial P/D: stalled P raises `prefill_dispatch` while `route` stays flat.
+    let request = post(&router, COMPLETIONS, request_body());
+    let p = prefill.call().await;
+    assert!(p.request.get("kv_transfer_params").is_some());
+    let scrape = metrics.scrape();
+    assert_eq!(
+        sample(&scrape, "stage_requests", &[("stage", "prefill_dispatch")]),
+        1.
+    );
+    assert_eq!(sample(&scrape, "stage_requests", &[("stage", "route")]), 0.);
+    assert_eq!(
+        sample(&scrape, "stage_requests", &[("stage", "decode_dispatch")]),
+        0.
+    );
+    assert!(decode.calls.try_recv().is_err());
+    p.respond.send(prefill_reply()).unwrap();
+    let d = decode.call().await;
+    assert!(d.request["kv_transfer_params"].is_object());
+    d.respond.send(completion_reply()).unwrap();
+    request
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let scrape = metrics.scrape();
+    assert_eq!(
+        sample(
+            &scrape,
+            "stage_duration_seconds_bucket",
+            &[("stage", "prefill_dispatch"), ("le", "240")]
+        ),
+        1.
+    );
+    assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
 
-        // Concurrent NIXL push: P and D stages overlap under one logical request.
-        let mut streaming = request_body();
-        streaming["stream"] = json!(true);
-        let request = post(&router, COMPLETIONS, streaming);
-        let (p, d) = tokio::join!(prefill.call(), decode.call());
-        let scrape = metrics.scrape();
-        assert_eq!(sample(&scrape, "active_requests", &[]), 1.);
-        p.respond.send(prefill_reply()).unwrap();
-        let tx = stream_reply(d);
-        let response = request.await.unwrap().error_for_status().unwrap();
-        send(
-            &tx,
-            "data: {\"choices\":[{\"index\":0,\"text\":\"ok\"}]}\n\ndata: [DONE]\n\n",
-        )
-        .await;
-        drop(tx);
-        response.bytes().await.unwrap();
-        metrics
-            .wait("P/D response", |s| sample(s, "active_requests", &[]) == 0.)
-            .await;
-    })
+    // Concurrent NIXL push: P and D stages overlap under one logical request.
+    let mut streaming = request_body();
+    streaming["stream"] = json!(true);
+    let request = post(&router, COMPLETIONS, streaming);
+    let (p, d) = tokio::join!(prefill.call(), decode.call());
+    let scrape = metrics.scrape();
+    assert_eq!(sample(&scrape, "active_requests", &[]), 1.);
+    assert_eq!(
+        sample(&scrape, "stage_requests", &[("stage", "prefill_dispatch")]),
+        1.
+    );
+    assert_eq!(
+        sample(&scrape, "stage_requests", &[("stage", "decode_dispatch")]),
+        1.
+    );
+    assert_eq!(sample(&scrape, "stage_requests", &[("stage", "route")]), 0.);
+    p.respond.send(prefill_reply()).unwrap();
+    let tx = stream_reply(d);
+    let response = request.await.unwrap().error_for_status().unwrap();
+    send(
+        &tx,
+        "data: {\"choices\":[{\"index\":0,\"text\":\"ok\"}]}\n\ndata: [DONE]\n\n",
+    )
     .await;
+    drop(tx);
+    response.bytes().await.unwrap();
+    let scrape = metrics.scrape();
+    assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
+}
+
+async fn program_queue_pauses_route_stage(metrics: &Metrics) {
+    let mut prefill = Worker::start().await;
+    let mut decode = Worker::start().await;
+    let mut cfg = config(pd_mode(&prefill, &decode));
+    cfg.program_scheduling = Some(
+        serde_json::from_value(json!({
+            "token_capacity_per_dp_rank": 64,
+            "max_active_programs_per_target": 1,
+            "enable_batch_gain_admission": false,
+            "decode_buffer_tokens": 8,
+            "metrics_interval_seconds": 0.05,
+            "queue_timeout_seconds": 20,
+            "force_resume_timeout_seconds": 15,
+            "pd": {"explicit_ttl": true, "max_prefill_requests_per_target": 1}
+        }))
+        .unwrap(),
+    );
+    let router = router(cfg).await;
+    let body = |program_id| {
+        json!({
+            "model": "test-model",
+            "prompt": (1..=44).collect::<Vec<u32>>(),
+            "max_tokens": 8,
+            "vllm_xargs": {"agentic_context": {"program_id": program_id, "expected_resume": false}}
+        })
+    };
+
+    let first = post(&router, COMPLETIONS, body("holding-capacity"));
+    prefill.call().await.respond.send(prefill_reply()).unwrap();
+    let first_decode = decode.call().await;
+
+    let second = post(&router, COMPLETIONS, body("queued-program"));
+    metrics
+        .wait("second program to queue", |s| {
+            sample(s, "active_requests", &[]) == 2.
+                && sample(s, "stage_requests", &[("stage", "route")]) == 0.
+        })
+        .await;
+    assert!(prefill.calls.try_recv().is_err());
+    second.abort();
+    let _ = second.await;
+    metrics
+        .wait("queued program dropped", |s| {
+            sample(s, "active_requests", &[]) == 1.
+        })
+        .await;
+
+    first_decode.respond.send(completion_reply()).unwrap();
+    first
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 0.);
 }
 
 async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
@@ -550,7 +628,19 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
     let after = metrics.scrape();
     assert_eq!(sample(&after, "active_requests", &[]), 0.);
 
-    // Ignore a gRPC worker in the same pool.
+    // A request dispatched to the gRPC worker in the same mixed IGW pool must
+    // disable metrics without leaking gauges or recording a `route` duration.
+    let route_before = sample(
+        &after,
+        "stage_duration_seconds_count",
+        &[("stage", "route")],
+    );
+    let preprocess_before = sample(
+        &after,
+        "stage_duration_seconds_count",
+        &[("stage", "preprocess")],
+    );
+    assert_eq!(preprocess_before, 1.);
     let grpc_reply = post(
         &app,
         RESPONSES,
@@ -561,11 +651,38 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
     let _ = grpc_reply.bytes().await;
     let after_grpc = metrics.scrape();
     assert_eq!(sample(&after_grpc, "active_requests", &[]), 0.);
+    assert_eq!(
+        sample(
+            &after_grpc,
+            "stage_duration_seconds_count",
+            &[("stage", "preprocess")]
+        ),
+        preprocess_before
+    );
+    assert_eq!(sample(&after_grpc, "stage_requests", &[]), 0.);
+    assert_eq!(
+        sample(
+            &after_grpc,
+            "stage_duration_seconds_count",
+            &[("stage", "route")]
+        ),
+        route_before
+    );
 }
 
 #[tokio::test]
 async fn completion_stream_retry_and_disconnect() {
     run_scenario(ordinary).await;
+}
+
+#[tokio::test]
+async fn pd_dispatch_stages() {
+    run_scenario(pd).await;
+}
+
+#[tokio::test]
+async fn program_admission_excludes_queue_time_from_routing() {
+    run_scenario(program_queue_pauses_route_stage).await;
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
+use super::request_metrics::{self, Stage};
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
@@ -551,6 +552,7 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
+    let _prefill_stage = request_metrics::stage(Stage::PrefillDispatch);
     let response =
         crate::otel_http::send_request(builder(client, p, "/v1/completions", headers).json(&r))
             .await
@@ -647,6 +649,7 @@ pub(super) async fn execute(
     pd_load: &Arc<super::pd_types::PdLoadManager>,
     decode_worker: Arc<dyn Worker>,
     prefill_trace: Option<KvDecisionTrace>,
+    routing_stage: &mut Option<request_metrics::StageTimer>,
 ) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
     // Discovery lacks a registration incarnation fence for this protocol.
     if runtime.discovery {
@@ -818,6 +821,9 @@ pub(super) async fn execute(
             }
         }
     }
+    // A handled turn is done routing. Early fallbacks leave the same timer
+    // with the caller so the native path does not record a second sample.
+    drop(routing_stage.take());
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();
     // Charge the same native P/D accounting the native two-stage path uses so
@@ -967,9 +973,10 @@ pub(super) async fn execute(
         let d_started = Instant::now();
         RouterMetrics::record_pd_decode_request(d_metric);
         attempt.begin_decode();
-        let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
-            .await
-            .map_err(|_| "PD decode transport failure")?;
+        let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
+        let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr)).await;
+        drop(decode_stage);
+        let response = response.map_err(|_| "PD decode transport failure")?;
         let streaming = request.get("stream") == Some(&Value::Bool(true));
         match gate_response(
             response,
@@ -1099,10 +1106,12 @@ pub(super) async fn execute(
                 RouterMetrics::record_pd_decode_request(d_metric);
                 // The first local attempt may have failed before decode began.
                 attempt.begin_decode();
+                let decode_stage = request_metrics::stage(Stage::DecodeDispatch);
                 let response =
                     crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
-                        .await
-                        .map_err(|_| "Cold fallback transport failure")?;
+                        .await;
+                drop(decode_stage);
+                let response = response.map_err(|_| "Cold fallback transport failure")?;
                 let gate = gate_response(
                     response,
                     request.get("stream") == Some(&Value::Bool(true)),

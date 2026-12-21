@@ -1,6 +1,10 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
 
 //! Exact-token multi-turn transport regressions. Mocks prove protocol rules, not GPU savings.
+#[path = "common/metrics.rs"]
+mod metrics_test;
+use metrics_test::{run_scenario, sample};
+
 use axum::{
     extract::{Json, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -13,6 +17,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
+use tokio::time::timeout;
 use vllm_router_rs::{
     config::{ConfigValidator, PolicyConfig, RouterConfig, RoutingMode},
     core::Worker,
@@ -246,6 +252,8 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    body_gate:
+        Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>>,
 }
 struct Engine {
     url: String,
@@ -280,6 +288,7 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        body_gate: Arc::new(Mutex::new(None)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -356,9 +365,17 @@ async fn generate(
                 "data: {}\n\ndata: [DONE]\n\n",
                 json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0}})
             );
-            return ([("content-type", "text/event-stream")], data).into_response();
+            return maybe_gate_body(
+                &s,
+                true,
+                ([("content-type", "text/event-stream")], data).into_response(),
+            );
         }
-        return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0}})).into_response();
+        return maybe_gate_body(
+            &s,
+            false,
+            Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0}})).into_response(),
+        );
     }
     if s.p && s.fail_warm && r.pointer("/kv_transfer_params/remote_request_id").is_some() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
@@ -388,9 +405,41 @@ async fn generate(
             final_usage,
             if s.partial { "" } else { "data: [DONE]\n\n" }
         );
-        return ([("content-type", "text/event-stream")], data).into_response();
+        return maybe_gate_body(
+            &s,
+            true,
+            ([("content-type", "text/event-stream")], data).into_response(),
+        );
     }
-    Json(value).into_response()
+    maybe_gate_body(&s, false, Json(value).into_response())
+}
+
+fn maybe_gate_body(
+    s: &StateData,
+    is_sse: bool,
+    resp: axum::response::Response,
+) -> axum::response::Response {
+    use futures_util::StreamExt;
+    if s.p {
+        return resp;
+    }
+    let Some(gate_tx) = s.body_gate.lock().unwrap().clone() else {
+        return resp;
+    };
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let _ = gate_tx.send(release_tx);
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let prelude: &'static [u8] = if is_sse { b": gate\n\n" } else { b" " };
+    let gated = futures_util::stream::once(async move {
+        Ok::<_, axum::Error>(axum::body::Bytes::from_static(prelude))
+    })
+    .chain(futures_util::stream::once(async move {
+        let _ = release_rx.await;
+        let bytes = axum::body::to_bytes(body, 16 * 1048576).await.unwrap();
+        Ok::<_, axum::Error>(bytes)
+    }));
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(gated))
 }
 async fn router(p: &Engine, d: &Engine) -> VllmPDRouter {
     router_with_local(p, d, false).await
@@ -552,6 +601,128 @@ async fn send_completion(
 fn next_prompt() -> Vec<u32> {
     vec![1, 2, 3, 42, 43, 44, 45, 99]
 }
+
+struct WarmHttpRouter {
+    _prefill: Engine, // Keep the mock server running for the full scenario.
+    decode: Engine,
+    client: reqwest::Client,
+    base: String,
+}
+
+impl WarmHttpRouter {
+    async fn start(local: bool, cache_seconds: f64) -> Self {
+        use vllm_router_rs::{
+            routers::RouterFactory,
+            server::{build_app, AppState},
+        };
+        let client = reqwest::Client::new();
+        let prefill = engine(true, false, false).await;
+        let decode = engine(false, false, false).await;
+        let (cfg, _) = warm_router_config(
+            &[&prefill],
+            &decode,
+            &PolicyConfig::RoundRobin,
+            local,
+            json!({"capability_cache_seconds": cache_seconds, "kv_events": false}),
+        );
+        let context = Arc::new(AppContext::new(cfg, client.clone(), 64, None, vec![]).unwrap());
+        let router: Arc<dyn RouterTrait> =
+            Arc::from(RouterFactory::create_router(&context).await.unwrap());
+        let app = build_app(
+            Arc::new(AppState {
+                router,
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            1024 * 1024,
+            vec![],
+            vec![],
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            _prefill: prefill,
+            decode,
+            client,
+            base,
+        }
+    }
+
+    async fn post(&self, prompt: &[u32], stream: bool) -> reqwest::Response {
+        self.client
+            .post(format!("{}/v1/completions", self.base))
+            .json(&completion_body("task", prompt, true, stream))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn complete(&self, prompt: &[u32], stream: bool) {
+        let response = self.post(prompt, stream).await.error_for_status().unwrap();
+        response.bytes().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn warm_remote_decode_dispatch_ends_at_headers() {
+    run_scenario(async |metrics| {
+        let router = WarmHttpRouter::start(true, 0.0).await;
+        let d = &router.decode;
+        let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
+        *d.state.body_gate.lock().unwrap() = Some(gate_tx);
+        let mut count = 0.;
+        for (prompt, reject_local, attempts) in [
+            (vec![1, 2, 3], false, &["primary"][..]),
+            (
+                next_prompt(),
+                true,
+                &["local rejection", "cold fallback"][..],
+            ),
+        ] {
+            d.state.fail_local.store(reject_local, Ordering::SeqCst);
+            let turn = router.complete(&prompt, reject_local);
+            let check_headers = async {
+                for attempt in attempts {
+                    count += 1.;
+                    // Hold this body until the router has observed the decode headers.
+                    let release = timeout(Duration::from_secs(3), gate_rx.recv())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("{attempt}: timed out waiting for decode body gate")
+                        })
+                        .expect("decode body gate closed");
+                    let labels = [("stage", "decode_dispatch")];
+                    let scrape = metrics
+                        .wait(attempt, |s| {
+                            sample(s, "stage_duration_seconds_count", &labels) >= count
+                        })
+                        .await;
+                    assert_eq!(
+                        sample(&scrape, "stage_requests", &labels),
+                        0.0,
+                        "{attempt}: decode_dispatch still active: {scrape}"
+                    );
+                    assert_eq!(
+                        sample(&scrape, "active_requests", &[("model", "unknown")]),
+                        1.0,
+                        "{attempt}: request ended before body: {scrape}"
+                    );
+                    release
+                        .send(())
+                        .expect("decode body dropped before release");
+                }
+            };
+            tokio::join!(turn, check_headers);
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
     let p = engine(true, false, false).await;
