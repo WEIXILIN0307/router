@@ -71,6 +71,10 @@ pub fn init_metrics() {
         "vllm_router_stage_duration_seconds",
         "Wall-clock seconds spent in each HTTP inference Router stage"
     );
+    describe_counter!(
+        "vllm_router_warm_remote_total",
+        "Observed warm-remote KV lookups, read outcomes, and candidate invalidations"
+    );
     // Request metrics
     describe_counter!(
         "vllm_router_requests_total",

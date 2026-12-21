@@ -199,6 +199,28 @@ pub(super) fn end_preprocess() {
     let _ = REQUEST.try_with(|request| request.lock().preprocess.take());
 }
 
+/// Both body wrappers must settle on the last declared byte, since Hyper
+/// may stop polling there. The inner Program wrapper settles first.
+pub(super) fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    headers
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+pub(super) fn consume_bytes(remaining: &mut Option<u64>, count: usize) {
+    *remaining = remaining.and_then(|n| n.checked_sub(count as u64));
+}
+
+/// An inner observer needs the terminal poll to settle a successful turn.
+#[derive(Clone, Copy)]
+pub(super) struct RequiresBodyEof;
+
 fn with_request(f: impl FnOnce(&mut RequestState)) {
     let _ = REQUEST.try_with(|request| f(&mut request.lock()));
 }
@@ -267,16 +289,35 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
     }));
     let guard = RequestGuard(state.clone());
     let response = REQUEST.scope(state.clone(), next.run(request)).await;
-    state.lock().preprocess.take();
-    if !state.lock().active() || response.body().is_end_stream() {
-        return response;
+    let (mut parts, body) = response.into_parts();
+    let enabled = {
+        let mut state = state.lock();
+        state.preprocess.take();
+        state.active()
+    };
+    if !enabled || body.is_end_stream() {
+        return Response::from_parts(parts, body);
     }
-    response.map(|body| {
+    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some();
+    let remaining_bytes = if body.size_hint().exact().is_some() {
+        None
+    } else if requires_eof {
+        parts.headers.remove(http::header::CONTENT_LENGTH);
+        None
+    } else {
+        content_length(&parts.headers)
+    };
+    if remaining_bytes == Some(0) {
+        return Response::from_parts(parts, body);
+    }
+    Response::from_parts(
+        parts,
         Body::new(MeasuredBody {
             body,
             guard: Some(guard),
-        })
-    })
+            remaining_bytes,
+        }),
+    )
 }
 
 struct RequestGuard(Arc<Mutex<RequestState>>);
@@ -290,7 +331,9 @@ impl Drop for RequestGuard {
 struct MeasuredBody {
     body: Body,
     guard: Option<RequestGuard>,
+    remaining_bytes: Option<u64>,
 }
+
 impl HttpBody for MeasuredBody {
     type Data = bytes::Bytes;
     type Error = axum::Error;
@@ -302,7 +345,13 @@ impl HttpBody for MeasuredBody {
         let this = self.get_mut();
         let result = Pin::new(&mut this.body).poll_frame(cx);
         if let Poll::Ready(frame) = &result {
-            if frame.as_ref().is_none_or(Result::is_err) || this.body.is_end_stream() {
+            if let Some(bytes) = frame.as_ref().and_then(|f| f.as_ref().ok()?.data_ref()) {
+                consume_bytes(&mut this.remaining_bytes, bytes.len());
+            }
+            if frame.as_ref().is_none_or(Result::is_err)
+                || this.body.is_end_stream()
+                || this.remaining_bytes == Some(0)
+            {
                 this.guard.take();
             }
         }
@@ -494,6 +543,84 @@ mod tests {
                     .lines()
                     .any(|line| line == "vllm_router_stage_requests{stage=\"preprocess\"} 0"));
                 assert!(!scrape.contains("vllm_router_stage_duration_seconds"));
+            })
+        });
+    }
+
+    #[test]
+    fn fixed_length_tracking_ignores_transfer_encoding_and_overrun() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(content_length(&headers), None);
+        headers.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+        assert_eq!(content_length(&headers), Some(0));
+        headers.insert(header::CONTENT_LENGTH, "5".parse().unwrap());
+        let mut remaining = content_length(&headers);
+        consume_bytes(&mut remaining, 3);
+        assert_eq!(remaining, Some(2));
+        consume_bytes(&mut remaining, 3);
+        assert_eq!(remaining, None);
+        headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        assert_eq!(content_length(&headers), None);
+    }
+
+    #[test]
+    fn fixed_length_lazy_json_preserves_content_length_and_records_metrics() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let payload = br#"{"choices":[{"text":"ok"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#;
+                let app = Router::new()
+                    .route(
+                        "/v1/completions",
+                        post(move || async move {
+                            let len = payload.len().to_string();
+                            (
+                                StatusCode::OK,
+                                [
+                                    (header::CONTENT_TYPE, "application/json"),
+                                    (header::CONTENT_LENGTH, len.as_str()),
+                                ],
+                                Body::from_stream(futures_util::stream::once(async move {
+                                    Ok::<_, axum::Error>(bytes::Bytes::from_static(payload))
+                                })),
+                            )
+                                .into_response()
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(measure));
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    payload.len().to_string()
+                );
+                // Simulate Hyper stopping after Content-Length bytes without a trailing None poll.
+                use futures_util::StreamExt;
+                let mut stream = response.into_body().into_data_stream();
+                let chunk = stream.next().await.unwrap().unwrap();
+                assert_eq!(chunk.as_ref(), payload);
+                drop(stream);
+
+                let scrape = handle.render();
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_active_requests{model="unresolved"} 0"#),
+                    "{scrape}"
+                );
             })
         });
     }

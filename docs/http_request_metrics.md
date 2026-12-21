@@ -19,6 +19,7 @@ to configure the Prometheus host and port.
 | `vllm_router_active_requests` | Gauge | `model` | Requests currently in flight. |
 | `vllm_router_stage_requests` | Gauge | `stage` | Requests currently in each stage. |
 | `vllm_router_stage_duration_seconds` | Histogram | `stage` | Time spent in each stage. |
+| `vllm_router_warm_remote_total` | Counter | `result` | Remote KV cache outcomes (`hit`, `miss`, `invalidated`). |
 
 ## Labels
 
@@ -32,3 +33,4 @@ to configure the Prometheus host and port.
 - A request counts once across retries and parallel prefill and decode work. Streaming requests stay active until the response ends or the client disconnects.
 - Prefill and decode dispatch can overlap. Decode dispatch ends when response headers arrive. Use engine metrics for KV transfer and GPU timing.
 - Prefill bypass records only decode dispatch.
+- `warm_remote_total` applies to P/D deployments with remote KV cache reuse.
