@@ -301,7 +301,7 @@ async fn ordinary(metrics: &Metrics) {
     }))
     .await;
 
-    // Streaming happy path: bounded model label, TTFT on first complete output event.
+    // Streaming happy path: bounded model label, TTFT on first complete output event, usage buckets.
     let request = post(
         &router,
         COMPLETIONS,
@@ -344,6 +344,19 @@ async fn ordinary(metrics: &Metrics) {
     response.bytes().await.unwrap();
     let scrape = metrics.scrape();
     assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+    assert_eq!(sample(&scrape, "input_tokens_count", &[route]), 1.);
+    assert_eq!(
+        sample(&scrape, "input_tokens_bucket", &[route, ("le", "16")]),
+        0.
+    );
+    assert_eq!(
+        sample(&scrape, "input_tokens_bucket", &[route, ("le", "32")]),
+        1.
+    );
+    assert_eq!(
+        sample(&scrape, "output_tokens_bucket", &[route, ("le", "4")]),
+        1.
+    );
 
     // Non-streaming retry: one logical active request across retry, no non-stream TTFT.
     let request = post(
@@ -371,6 +384,8 @@ async fn ordinary(metrics: &Metrics) {
     let scrape = metrics.scrape();
     assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
     assert_eq!(sample(&scrape, "ttft_seconds_count", &[route]), 1.);
+    assert_eq!(sample(&scrape, "input_tokens_count", &[route]), 2.);
+    assert_eq!(sample(&scrape, "output_tokens_count", &[route]), 2.);
 
     // Dropping a live stream releases the request.
     let request = post(
@@ -394,7 +409,7 @@ async fn chat_and_responses(metrics: &Metrics) {
     }))
     .await;
 
-    // Chat SSE: TTFT starts at the first reasoning or content delta.
+    // Chat SSE: metadata does not trigger TTFT; reasoning/content delta does.
     let request = post(
         &router,
         CHAT,
@@ -432,6 +447,8 @@ async fn chat_and_responses(metrics: &Metrics) {
         sample(&scrape, "ttft_seconds_count", &[route, ("stream", "true")]),
         1.
     );
+    assert_eq!(sample(&scrape, "input_tokens_count", &[route]), 1.);
+    assert_eq!(sample(&scrape, "output_tokens_count", &[route]), 1.);
 
     // Responses SSE happy path.
     let request = post(
@@ -466,6 +483,11 @@ async fn chat_and_responses(metrics: &Metrics) {
     let scrape = metrics.scrape();
     assert_eq!(
         sample(&scrape, "ttft_seconds_count", &[route, ("stream", "true")]),
+        1.
+    );
+    assert_eq!(sample(&scrape, "input_tokens_count", &[route]), 1.);
+    assert_eq!(
+        sample(&scrape, "output_tokens_bucket", &[route, ("le", "1")]),
         1.
     );
 }
@@ -726,6 +748,10 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
         .await
         .unwrap();
     let after = metrics.scrape();
+    assert_eq!(
+        sample(&after, "input_tokens_count", &[("route", RESPONSES)]),
+        1.
+    );
     assert_eq!(sample(&after, "active_requests", &[]), 0.);
 
     // A request dispatched to the gRPC worker in the same mixed IGW pool must
@@ -776,7 +802,7 @@ async fn completion_stream_retry_and_disconnect() {
 }
 
 #[tokio::test]
-async fn chat_and_responses_ttft() {
+async fn chat_and_responses_ttft_and_usage() {
     run_scenario(chat_and_responses).await;
 }
 

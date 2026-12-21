@@ -3,7 +3,10 @@
 use std::{
     future::{poll_fn, Future},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -24,7 +27,7 @@ use crate::{
     server::AppContext,
 };
 
-use super::response_metrics::{supports_route, Sse};
+use super::response_metrics::{Observer, Usage};
 
 fn start_gauge(model: &str) -> (String, Gauge) {
     let gauge = gauge!("vllm_router_active_requests", "model" => model.to_owned());
@@ -211,6 +214,11 @@ pub(super) fn echo(echo: bool) {
     let _ = REQUEST.try_with(|request| request.lock().echo = echo);
 }
 
+/// Per-response status for HTTP forwarding loops that run outside the body
+/// poll. If a retry discards a response, this evidence is discarded with it.
+#[derive(Clone, Default)]
+pub(super) struct ProducerEvidence(Arc<ProducerState>);
+
 /// Both body wrappers must settle on the last declared byte, since Hyper
 /// may stop polling there. The inner Program wrapper settles first.
 pub(super) fn content_length(headers: &http::HeaderMap) -> Option<u64> {
@@ -232,6 +240,32 @@ pub(super) fn consume_bytes(remaining: &mut Option<u64>, count: usize) {
 /// An inner observer needs the terminal poll to settle a successful turn.
 #[derive(Clone, Copy)]
 pub(super) struct RequiresBodyEof;
+
+#[derive(Default)]
+struct ProducerState {
+    failed: AtomicBool,
+    usage: Mutex<Option<Usage>>,
+}
+
+impl ProducerEvidence {
+    pub(super) fn current() -> Option<Self> {
+        active().then(Self::default)
+    }
+
+    pub(super) fn fail(evidence: Option<&Self>) {
+        if let Some(evidence) = evidence {
+            evidence.0.failed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn hidden_usage(&self, usage: Usage) {
+        *self.0.usage.lock() = Some(usage);
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed.load(Ordering::Acquire)
+    }
+}
 
 fn with_request(f: impl FnOnce(&mut RequestState)) {
     let _ = REQUEST.try_with(|request| f(&mut request.lock()));
@@ -329,9 +363,15 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
         && content_type
             .as_ref()
             .is_some_and(|ty| ty.essence_str() == "text/event-stream");
-    let observer = (parts.status.is_success() && identity && sse && supports_route(route))
-        .then(|| Sse::new(route, echo));
-    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some();
+    let json = !is_stream
+        && content_type.is_some_and(|ty| {
+            ty.subtype() == "json" || ty.suffix().is_some_and(|suffix| suffix == "json")
+        });
+    let observer = (parts.status.is_success() && identity && (sse || json))
+        .then(|| Observer::new(route, sse, echo))
+        .flatten();
+    let evidence = parts.extensions.remove::<ProducerEvidence>();
+    let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some() || evidence.is_some();
     let remaining_bytes = if body.size_hint().exact().is_some() {
         None
     } else if requires_eof {
@@ -350,6 +390,8 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
             guard: Some(guard),
             observer,
             started,
+            route,
+            evidence,
             remaining_bytes,
         }),
     )
@@ -366,8 +408,10 @@ impl Drop for RequestGuard {
 struct MeasuredBody {
     body: Body,
     guard: Option<RequestGuard>,
-    observer: Option<Sse>,
+    observer: Option<Observer>,
     started: Instant,
+    route: &'static str,
+    evidence: Option<ProducerEvidence>,
     remaining_bytes: Option<u64>,
 }
 
@@ -388,10 +432,18 @@ impl HttpBody for MeasuredBody {
                     observer.observe(bytes, this.started, Instant::now());
                 }
             }
+            let failed = frame.as_ref().is_some_and(Result::is_err)
+                || this.evidence.as_ref().is_some_and(ProducerEvidence::failed);
             if frame.as_ref().is_none_or(Result::is_err)
                 || this.body.is_end_stream()
                 || this.remaining_bytes == Some(0)
             {
+                if !failed {
+                    if let Some(observer) = this.observer.take() {
+                        let usage = this.evidence.as_ref().and_then(|e| *e.0.usage.lock());
+                        observer.finish(this.route, usage);
+                    }
+                }
                 this.guard.take();
             }
         }
@@ -588,6 +640,59 @@ mod tests {
     }
 
     #[test]
+    fn hidden_usage_from_producer_evidence_records_token_histograms() {
+        let recorder = local_recorder();
+        let handle = recorder.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let app = Router::new()
+                    .route(
+                        "/v1/completions",
+                        post(|| async {
+                            stream(true);
+                            let evidence = ProducerEvidence::current().unwrap();
+                            evidence.hidden_usage((Some(11), Some(3)));
+                            let mut response = (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "data: {\"choices\":[{\"text\":\"hi\"}]}\n\ndata: [DONE]\n\n",
+                            )
+                                .into_response();
+                            response.extensions_mut().insert(evidence);
+                            response
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(measure));
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let scrape = handle.render();
+                assert!(scrape
+                    .lines()
+                    .any(|line| line
+                        == "vllm_router_input_tokens_count{route=\"/v1/completions\"} 1"));
+                assert!(scrape
+                    .lines()
+                    .any(|line| line
+                        == "vllm_router_output_tokens_count{route=\"/v1/completions\"} 1"));
+            })
+        });
+    }
+
+    #[test]
     fn fixed_length_tracking_ignores_transfer_encoding_and_overrun() {
         let mut headers = http::HeaderMap::new();
         assert_eq!(content_length(&headers), None);
@@ -659,6 +764,18 @@ mod tests {
                     scrape
                         .lines()
                         .any(|line| line == r#"vllm_router_active_requests{model="unresolved"} 0"#),
+                    "{scrape}"
+                );
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_input_tokens_sum{route="/v1/completions"} 5"#),
+                    "{scrape}"
+                );
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line == r#"vllm_router_output_tokens_sum{route="/v1/completions"} 2"#),
                     "{scrape}"
                 );
             })
