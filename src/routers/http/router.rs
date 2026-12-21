@@ -2296,6 +2296,12 @@ impl Router {
         if pool == Some(crate::backend::WorkerPoolKind::Grpc) {
             request_metrics::disable();
         }
+        request_metrics::stream(is_stream);
+        request_metrics::echo(match typed_req.grpc_request() {
+            Some(GrpcRequestRef::Chat(chat)) => chat.echo.unwrap_or(false),
+            Some(GrpcRequestRef::Completion(request)) => request.echo,
+            None => false,
+        });
         let raw_body = if is_http {
             raw_body
         } else {
@@ -4273,6 +4279,12 @@ impl RouterTrait for Router {
             .get("stream")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        request_metrics::stream(is_stream);
+        request_metrics::echo(
+            body.get("echo")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        );
         let lora_name = body
             .get("lora_name")
             .and_then(serde_json::Value::as_str)
