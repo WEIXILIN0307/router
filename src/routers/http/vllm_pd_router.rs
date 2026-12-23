@@ -1816,6 +1816,18 @@ impl VllmPDRouter {
         let runtime = self.program_runtime.as_ref()?;
         request_metrics::end_preprocess();
         let mut routing_stage = request_metrics::stage(MetricStage::Route);
+        request_metrics::echo(
+            request
+                .get("echo")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        request_metrics::stream(
+            request
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
         let streaming = request
             .get("stream")
             .and_then(Value::as_bool)
@@ -4269,6 +4281,8 @@ impl RouterTrait for VllmPDRouter {
         );
 
         // Body is already a serde_json::Value, use it directly
+        request_metrics::stream(body.get("stream").and_then(Value::as_bool).unwrap_or(false));
+        request_metrics::echo(body.get("echo").and_then(Value::as_bool).unwrap_or(false));
         request_metrics::end_preprocess();
         let request_json = body;
 

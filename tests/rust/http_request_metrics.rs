@@ -301,7 +301,7 @@ async fn ordinary(metrics: &Metrics) {
     }))
     .await;
 
-    // The label comes from the selected worker, never the user payload.
+    // Streaming happy path: bounded model label, TTFT on first complete output event.
     let request = post(
         &router,
         COMPLETIONS,
@@ -320,9 +320,21 @@ async fn ordinary(metrics: &Metrics) {
         1.
     );
     assert!(!scrape.contains("model=\"user-generated-label\""));
+    assert_eq!(sample(&scrape, "ttft_seconds_count", &[]), 0.);
 
     send(&tx, "irst\"}]}\r\n\r\n").await;
     read_until(&mut response, "}]}\r\n\r\n").await;
+    let route = ("route", COMPLETIONS);
+    let scrape = metrics.scrape();
+    assert_eq!(
+        sample(&scrape, "ttft_seconds_count", &[route, ("stream", "true")]),
+        1.
+    );
+    assert_eq!(
+        sample(&scrape, "ttft_seconds_bucket", &[route, ("le", "120")]),
+        1.
+    );
+
     send(
         &tx,
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n",
@@ -333,7 +345,7 @@ async fn ordinary(metrics: &Metrics) {
     let scrape = metrics.scrape();
     assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
 
-    // The retry is still one request.
+    // Non-streaming retry: one logical active request across retry, no non-stream TTFT.
     let request = post(
         &router,
         COMPLETIONS,
@@ -358,6 +370,7 @@ async fn ordinary(metrics: &Metrics) {
     response.bytes().await.unwrap();
     let scrape = metrics.scrape();
     assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+    assert_eq!(sample(&scrape, "ttft_seconds_count", &[route]), 1.);
 
     // Dropping a live stream releases the request.
     let request = post(
@@ -372,6 +385,89 @@ async fn ordinary(metrics: &Metrics) {
             sample(s, "active_requests", &[]) == 0.
         })
         .await;
+}
+
+async fn chat_and_responses(metrics: &Metrics) {
+    let mut worker = Worker::start().await;
+    let router = router(config(RoutingMode::Regular {
+        worker_urls: vec![worker.server.url.clone()],
+    }))
+    .await;
+
+    // Chat SSE: TTFT starts at the first reasoning or content delta.
+    let request = post(
+        &router,
+        CHAT,
+        json!({
+            "model":"test-model", "messages":[{"role":"user","content":"hello"}], "stream":true,
+            "stream_options":{"include_usage":true},
+        }),
+    );
+    let tx = stream_reply(worker.call().await);
+    let mut response = request.await.unwrap().error_for_status().unwrap();
+    send(
+        &tx,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+    )
+    .await;
+    read_until(&mut response, "\"assistant\"}}]}\n\n").await;
+    let route = ("route", CHAT);
+    assert_eq!(
+        sample(&metrics.scrape(), "ttft_seconds_count", &[route]),
+        0.
+    );
+    send(
+        &tx,
+        concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Think\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        ),
+    )
+    .await;
+    drop(tx);
+    response.bytes().await.unwrap();
+    let scrape = metrics.scrape();
+    assert_eq!(
+        sample(&scrape, "ttft_seconds_count", &[route, ("stream", "true")]),
+        1.
+    );
+
+    // Responses SSE happy path.
+    let request = post(
+        &router,
+        RESPONSES,
+        json!({"model":"test-model","input":"hello","stream":true}),
+    );
+    let tx = stream_reply(worker.call().await);
+    let mut response = request.await.unwrap().error_for_status().unwrap();
+    send(
+        &tx,
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\n",
+    )
+    .await;
+    read_until(&mut response, "\"message\"}}\n\n").await;
+    let route = ("route", RESPONSES);
+    assert_eq!(
+        sample(&metrics.scrape(), "ttft_seconds_count", &[route]),
+        0.
+    );
+    send(
+        &tx,
+        concat!(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+            "data: [DONE]\n\n",
+        ),
+    )
+    .await;
+    drop(tx);
+    response.bytes().await.unwrap();
+    let scrape = metrics.scrape();
+    assert_eq!(
+        sample(&scrape, "ttft_seconds_count", &[route, ("stream", "true")]),
+        1.
+    );
 }
 
 fn completion_reply() -> Response {
@@ -473,6 +569,10 @@ async fn pd(metrics: &Metrics) {
     drop(tx);
     response.bytes().await.unwrap();
     let scrape = metrics.scrape();
+    assert_eq!(
+        sample(&scrape, "ttft_seconds_count", &[("route", COMPLETIONS)]),
+        1.
+    );
     assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
 }
 
@@ -673,6 +773,11 @@ async fn igw_http_with_unrelated_grpc_worker(metrics: &Metrics) {
 #[tokio::test]
 async fn completion_stream_retry_and_disconnect() {
     run_scenario(ordinary).await;
+}
+
+#[tokio::test]
+async fn chat_and_responses_ttft() {
+    run_scenario(chat_and_responses).await;
 }
 
 #[tokio::test]

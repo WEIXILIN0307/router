@@ -63,6 +63,10 @@ pub fn init_metrics() {
         "vllm_router_active_requests",
         "Active HTTP inference requests by registered worker model, including queueing and streaming"
     );
+    describe_histogram!(
+        "vllm_router_ttft_seconds",
+        "Router-side time to first generated output in seconds, including queueing and Router overhead"
+    );
     describe_gauge!(
         "vllm_router_stage_requests",
         "HTTP inference requests currently in each Router stage (P/D dispatch legs can overlap)"
@@ -630,6 +634,7 @@ fn configure_prometheus_buckets(builder: PrometheusBuilder) -> PrometheusBuilder
     ];
     let builder =
         route_outcome::set_token_buckets(set_program_scheduling_buckets(builder), TOKEN_BUCKETS);
+    let builder = set_http_inference_buckets(builder);
     builder
         .set_buckets_for_metric(duration_matcher, &duration_bucket)
         .expect("failed to set duration bucket")
@@ -654,6 +659,17 @@ pub fn start_prometheus(config: PrometheusConfig) {
 /// Build a recorder with the same histogram buckets as the HTTP exporter.
 pub fn build_prometheus_recorder() -> metrics_exporter_prometheus::PrometheusRecorder {
     configure_prometheus_buckets(PrometheusBuilder::new()).build_recorder()
+}
+
+fn set_http_inference_buckets(builder: PrometheusBuilder) -> PrometheusBuilder {
+    builder
+        .set_buckets_for_metric(
+            Matcher::Full("vllm_router_ttft_seconds".into()),
+            &[
+                0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60., 120.,
+            ],
+        )
+        .expect("failed to set TTFT buckets")
 }
 
 fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuilder {

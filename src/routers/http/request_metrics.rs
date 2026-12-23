@@ -24,6 +24,8 @@ use crate::{
     server::AppContext,
 };
 
+use super::response_metrics::{supports_route, Sse};
+
 fn start_gauge(model: &str) -> (String, Gauge) {
     let gauge = gauge!("vllm_router_active_requests", "model" => model.to_owned());
     gauge.increment(1);
@@ -32,6 +34,8 @@ fn start_gauge(model: &str) -> (String, Gauge) {
 
 struct RequestState {
     model: Option<(String, Gauge)>,
+    stream: bool,
+    echo: bool,
     preprocess: Option<StageTimer>,
 }
 
@@ -199,6 +203,14 @@ pub(super) fn end_preprocess() {
     let _ = REQUEST.try_with(|request| request.lock().preprocess.take());
 }
 
+pub(super) fn stream(stream: bool) {
+    let _ = REQUEST.try_with(|request| request.lock().stream = stream);
+}
+
+pub(super) fn echo(echo: bool) {
+    let _ = REQUEST.try_with(|request| request.lock().echo = echo);
+}
+
 /// Both body wrappers must settle on the last declared byte, since Hyper
 /// may stop polling there. The inner Program wrapper settles first.
 pub(super) fn content_length(headers: &http::HeaderMap) -> Option<u64> {
@@ -255,7 +267,7 @@ pub(crate) async fn middleware(
 ) -> Response {
     let config = &context.router_config;
     if request.method() != http::Method::POST
-        || !is_measured_route(request.uri().path())
+        || route_label(request.uri().path()).is_none()
         || config.epd.is_some()
         || matches!(config.mode, RoutingMode::OpenAI { .. })
     {
@@ -270,34 +282,55 @@ pub(crate) async fn middleware(
     track_request(request, next, count_on_entry).await
 }
 
-fn is_measured_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/chat/completions"
-            | "/v1/completions"
-            | "/v1/responses"
-            | "/generate"
-            | "/inference/v1/generate"
-    )
+fn route_label(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/chat/completions" => Some("/v1/chat/completions"),
+        "/v1/completions" => Some("/v1/completions"),
+        "/v1/responses" => Some("/v1/responses"),
+        "/generate" => Some("/generate"),
+        "/inference/v1/generate" => Some("/inference/v1/generate"),
+        _ => None,
+    }
 }
 
 async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Response {
+    let started = Instant::now();
+    let route = route_label(request.uri().path()).expect("measured route has a static label");
     let model = count_on_entry.then(|| start_gauge("unresolved"));
     let state = Arc::new(Mutex::new(RequestState {
         model,
+        stream: false,
+        echo: false,
         preprocess: None,
     }));
     let guard = RequestGuard(state.clone());
     let response = REQUEST.scope(state.clone(), next.run(request)).await;
     let (mut parts, body) = response.into_parts();
-    let enabled = {
+    let (is_stream, echo, enabled) = {
         let mut state = state.lock();
         state.preprocess.take();
-        state.active()
+        (state.stream, state.echo, state.active())
     };
     if !enabled || body.is_end_stream() {
         return Response::from_parts(parts, body);
     }
+
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    let identity = parts
+        .headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let sse = is_stream
+        && content_type
+            .as_ref()
+            .is_some_and(|ty| ty.essence_str() == "text/event-stream");
+    let observer = (parts.status.is_success() && identity && sse && supports_route(route))
+        .then(|| Sse::new(route, echo));
     let requires_eof = parts.extensions.remove::<RequiresBodyEof>().is_some();
     let remaining_bytes = if body.size_hint().exact().is_some() {
         None
@@ -315,6 +348,8 @@ async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Re
         Body::new(MeasuredBody {
             body,
             guard: Some(guard),
+            observer,
+            started,
             remaining_bytes,
         }),
     )
@@ -331,6 +366,8 @@ impl Drop for RequestGuard {
 struct MeasuredBody {
     body: Body,
     guard: Option<RequestGuard>,
+    observer: Option<Sse>,
+    started: Instant,
     remaining_bytes: Option<u64>,
 }
 
@@ -347,6 +384,9 @@ impl HttpBody for MeasuredBody {
         if let Poll::Ready(frame) = &result {
             if let Some(bytes) = frame.as_ref().and_then(|f| f.as_ref().ok()?.data_ref()) {
                 consume_bytes(&mut this.remaining_bytes, bytes.len());
+                if let Some(observer) = &mut this.observer {
+                    observer.observe(bytes, this.started, Instant::now());
+                }
             }
             if frame.as_ref().is_none_or(Result::is_err)
                 || this.body.is_end_stream()
