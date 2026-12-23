@@ -603,7 +603,7 @@ fn next_prompt() -> Vec<u32> {
 }
 
 struct WarmHttpRouter {
-    _prefill: Engine, // Keep the mock server running for the full scenario.
+    prefill: Engine,
     decode: Engine,
     client: reqwest::Client,
     base: String,
@@ -646,7 +646,7 @@ impl WarmHttpRouter {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
-            _prefill: prefill,
+            prefill,
             decode,
             client,
             base,
@@ -733,6 +733,30 @@ async fn scrape_warm_remote_outcomes_through_http_router() {
             })
             .await;
         assert_eq!(sample(&scrape, "warm_remote_total", &labels), 1.);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cold_retry_counts_prefill_epoch_mismatch_once() {
+    run_scenario(async |metrics| {
+        let router = WarmHttpRouter::start(true, 10.0).await;
+        router.complete(&[1, 2, 3], false).await;
+
+        // The prefill worker restarts after the Router caches its identity.
+        router.decode.state.fail_local.store(true, Ordering::SeqCst);
+        router.prefill.state.epoch.store(2, Ordering::SeqCst);
+        let response = router.post(&next_prompt(), false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "P retry response instance epoch mismatch"
+        );
+        let scrape = metrics.scrape();
+        assert_eq!(
+            sample(&scrape, "pd_handoff_total", &[("result", "failed")]),
+            1.0
+        );
     })
     .await;
 }

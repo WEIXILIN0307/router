@@ -22,6 +22,7 @@ to configure the Prometheus host and port.
 | `vllm_router_output_tokens` | Histogram | `route` | Output tokens reported by the engine. |
 | `vllm_router_stage_requests` | Gauge | `stage` | Requests currently in each stage. |
 | `vllm_router_stage_duration_seconds` | Histogram | `stage` | Time spent in each stage. |
+| `vllm_router_pd_handoff_total` | Counter | `result` | P/D handoff outcomes (`ok`, `rejected`, `timeout`, `failed`). |
 | `vllm_router_warm_remote_total` | Counter | `result` | Remote KV cache outcomes (`hit`, `miss`, `invalidated`). |
 
 ## Labels
@@ -37,5 +38,5 @@ to configure the Prometheus host and port.
 - A request counts once across retries and parallel prefill and decode work. Streaming requests stay active until the response ends or the client disconnects.
 - Only the three OpenAI routes report TTFT and token usage. TTFT excludes requests with `echo=true`. Token metrics require a successful response with usage.
 - Prefill and decode dispatch can overlap. Decode dispatch ends when response headers arrive. Use engine metrics for KV transfer and GPU timing.
-- Prefill bypass records only decode dispatch.
+- Prefill bypass records only decode dispatch. A retry through both workers records its own dispatches and handoff.
 - `warm_remote_total` applies to P/D deployments with remote KV cache reuse.

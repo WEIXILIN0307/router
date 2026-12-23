@@ -1,4 +1,4 @@
-use super::request_metrics::{self, Stage as MetricStage};
+use super::request_metrics::{self, Handoff, ParallelHandoff, Stage as MetricStage};
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -14,6 +14,7 @@ use super::pd_router::PdRouterBase;
 use super::pd_types::{
     PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
 };
+use super::response_metrics::{self, ResponseOutcome};
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
@@ -278,6 +279,43 @@ fn cache_aware_prefill_tokens(
                 .map(|prompts| (base.clone(), prompts.clone()))
         })
         .collect()
+}
+
+fn has_kv_params(params: &Value) -> bool {
+    params.as_object().is_some_and(|params| !params.is_empty())
+}
+
+fn prefill_outcome(path: &str, value: &Value) -> ResponseOutcome {
+    if path == "/v1/responses" {
+        // Prefill may return only transfer metadata. An explicit status takes precedence.
+        if !value["status"].is_null() {
+            return response_metrics::responses_outcome(value);
+        }
+        if !has_kv_params(&value["kv_transfer_params"]) {
+            return ResponseOutcome::Failure;
+        }
+    }
+    if !value.is_object()
+        || response_metrics::is_error(value)
+        || response_metrics::has_aborted_choice(path, response_metrics::choices(value))
+    {
+        return ResponseOutcome::Failure;
+    }
+    ResponseOutcome::Success
+}
+
+async fn send_parallel_decode(
+    decode: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let result = decode.await;
+    // Decode may finish while Prefill is still pending and the join can be cancelled.
+    if let Some(failure) = match &result {
+        Ok(response) => Handoff::from_status(response.status()),
+        Err(error) => Some(Handoff::from_error(error)),
+    } {
+        ParallelHandoff::decode(failure);
+    }
+    result
 }
 
 /// Buffer budget for stage responses. Oversized Decode bodies are streamed;
@@ -2945,13 +2983,24 @@ impl VllmPDRouter {
         // Program permits cover successful Prefill body consumption, not Decode.
         drop(prefill_permit);
         drop(prefill_stage);
-        let prefill_bytes = finished_prefill?;
-        let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
-            .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
+        let prefill_bytes = finished_prefill.inspect_err(|e| Handoff::http_failure(e.status()))?;
+        let prefill_response_json: Value =
+            serde_json::from_slice(&prefill_bytes).map_err(|_| {
+                Handoff::Failed.observed();
+                PdRequestError::protocol(PdPhase::Prefill)
+            })?;
+        let prefill = prefill_outcome(path, &prefill_response_json);
+        let handoff_failed = prefill == ResponseOutcome::Failure;
+        if handoff_failed {
+            Handoff::Failed.observed();
+        }
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            if !handoff_failed {
+                Handoff::Failed.observed();
+            }
             return Ok(PdRequestError::InvalidMooncakeHandoff.into_response());
         }
 
@@ -2962,6 +3011,9 @@ impl VllmPDRouter {
                 .get("kv_transfer_params")
                 .is_some_and(Value::is_object)
         {
+            if !handoff_failed {
+                Handoff::Failed.observed();
+            }
             return Err(PdRequestError::protocol(PdPhase::Prefill).into());
         }
 
@@ -3011,12 +3063,14 @@ impl VllmPDRouter {
                 obj.remove("ec_transfer_params");
             }
         }
+        let mut has_envelope = false;
         if let Some(params) = self.build_decode_kv_transfer_params(
             prefill_worker.as_ref(),
             Some(&prefill_response_json),
             transfer_id.as_deref(),
             Some(&request_id),
         ) {
+            has_envelope = has_kv_params(&params);
             decode_request["kv_transfer_params"] = params;
         } else {
             warn!(
@@ -3061,12 +3115,19 @@ impl VllmPDRouter {
         {
             Ok(resp) => resp,
             Err(e) => {
+                if !handoff_failed {
+                    Handoff::from_error(&e).observed();
+                }
                 attempt.finish_decode();
                 RouterMetrics::record_pd_prefill_request(&prefill_base_url);
                 return Err(PdRequestError::from_reqwest(PdPhase::Decode, e).into());
             }
         };
 
+        Handoff::pending_after_prefill(
+            has_envelope && !handoff_failed && decode_response.status().is_success(),
+            prefill != ResponseOutcome::Pending,
+        );
         self.handle_decode_response(
             decode_response,
             Some(&prefill_response_json),
@@ -3082,6 +3143,12 @@ impl VllmPDRouter {
             request_metrics,
         )
         .await
+        .inspect_err(|error| {
+            if !handoff_failed {
+                Handoff::pending(false);
+                Handoff::http_failure(error.status());
+            }
+        })
     }
 
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
@@ -3477,7 +3544,7 @@ impl VllmPDRouter {
         });
         let mut d = Box::pin(async move {
             let _stage = decode_stage;
-            decode.await
+            send_parallel_decode(decode).await
         });
         let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
@@ -3593,6 +3660,7 @@ impl VllmPDRouter {
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
+        let handoff = ParallelHandoff::new();
         let prefill = prepare_stage(
             KvDecisionStage::Prefill,
             &prefill_url,
@@ -3631,7 +3699,7 @@ impl VllmPDRouter {
             // Only expand the optional JSON once both legs have completed.
             let decode_fut = async {
                 let _stage = request_metrics::stage(MetricStage::DecodeDispatch);
-                decode.await
+                send_parallel_decode(decode).await
             };
             prefill_first(prefill_fut, decode_fut)
                 .await
@@ -3651,7 +3719,29 @@ impl VllmPDRouter {
             // load release, profiling cleanup, and deferred body capture.
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         }
-        let (prefill_response_json, decode_response) = result?;
+        let (prefill_response_json, decode_response) = result.inspect_err(|error| {
+            if let Some(failure) = Handoff::from_status(error.status()) {
+                if decode_failed {
+                    ParallelHandoff::decode(failure);
+                } else {
+                    ParallelHandoff::prefill(failure);
+                }
+            }
+        })?;
+        let prefill = match &prefill_response_json {
+            Some(json) => prefill_outcome(path, json),
+            // An early Decode rejection leaves the Mooncake Prefill leg draining.
+            None if self.kv_connector == KvConnector::Mooncake => ResponseOutcome::Pending,
+            None => ResponseOutcome::Failure,
+        };
+        if prefill == ResponseOutcome::Failure {
+            ParallelHandoff::prefill(Handoff::Failed);
+        }
+        let handoff_failed = handoff.finish();
+        Handoff::pending_after_prefill(
+            !handoff_failed && decode_response.status().is_success(),
+            prefill != ResponseOutcome::Pending,
+        );
         if let Some(json) = prefill_response_json.as_ref() {
             self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
@@ -3685,6 +3775,12 @@ impl VllmPDRouter {
             request_metrics,
         )
         .await
+        .inspect_err(|error| {
+            if !handoff_failed {
+                Handoff::pending(false);
+                Handoff::http_failure(error.status());
+            }
+        })
     }
 
     /// Create a new vLLM PD router
@@ -4576,6 +4672,42 @@ mod tests {
             .select_program_prefill_index(&second, &request, "/v1/completions", None)
             .unwrap();
         assert_ne!(picked, busy);
+    }
+
+    #[test]
+    fn responses_prefill_accepts_kv_metadata_and_respects_explicit_status() {
+        use ResponseOutcome::{Failure, Pending, Success};
+        let path = "/v1/responses";
+        assert_eq!(prefill_outcome(path, &json!({})), Failure);
+        assert_eq!(
+            prefill_outcome(path, &json!({"kv_transfer_params":{}})),
+            Failure
+        );
+        let mut reply = json!({"kv_transfer_params":{"remote_engine_id":"P"}});
+        assert_eq!(prefill_outcome(path, &reply), Success);
+        reply["status"] = Value::Null;
+        assert_eq!(prefill_outcome(path, &reply), Success);
+        assert_eq!(response_metrics::responses_outcome(&reply), Failure);
+        assert_eq!(prefill_outcome(path, &json!({"status":null})), Failure);
+        assert_eq!(
+            prefill_outcome(path, &json!({"status":null,"kv_transfer_params":{}})),
+            Failure
+        );
+        for (status, reason, expected) in [
+            ("queued", None, Pending),
+            ("in_progress", None, Pending),
+            ("completed", None, Success),
+            ("unknown", None, Failure),
+            ("failed", None, Failure),
+            ("cancelled", None, Failure),
+            ("incomplete", Some("max_output_tokens"), Success),
+            ("incomplete", Some("content_filter"), Failure),
+            ("incomplete", None, Failure),
+        ] {
+            reply["status"] = json!(status);
+            reply["incomplete_details"] = json!({"reason": reason});
+            assert_eq!(prefill_outcome(path, &reply), expected, "{reply}");
+        }
     }
 
     fn mooncake_test_router() -> VllmPDRouter {

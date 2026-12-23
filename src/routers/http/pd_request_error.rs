@@ -115,7 +115,7 @@ impl PdRequestError {
             Self::Internal(_) => None,
         }
     }
-    fn status(&self) -> StatusCode {
+    pub(super) fn status(&self) -> StatusCode {
         match self {
             Self::UpstreamHttp(error) => error.status,
             Self::Transport(TransportError {
@@ -454,6 +454,14 @@ impl From<PdRequestError> for PdDispatchError {
     }
 }
 impl PdDispatchError {
+    /// Classify the attempt before reading an upstream error body.
+    pub(super) fn status(&self) -> StatusCode {
+        match self {
+            Self::Classified(error) => error.status(),
+            Self::Http { response, .. } => response.status(),
+        }
+    }
+
     pub(super) fn http(phase: PdPhase, response: reqwest::Response) -> Self {
         Self::Http {
             phase,
