@@ -17,6 +17,7 @@ to configure the Prometheus host and port.
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `vllm_router_active_requests` | Gauge | `model` | Requests currently in flight. |
+| `vllm_router_requests_cancelled_total` | Counter | `stage` | Client disconnects, counted once per request. |
 | `vllm_router_ttft_seconds` | Histogram | `route`, `stream` | Time to first streamed output, including queueing and routing. |
 | `vllm_router_input_tokens` | Histogram | `route` | Input tokens reported by the engine. |
 | `vllm_router_output_tokens` | Histogram | `route` | Output tokens reported by the engine. |
@@ -31,11 +32,12 @@ to configure the Prometheus host and port.
   or `unknown` if unavailable. P/D uses the selected decode worker's model ID
   even during prefill.
 - `route` is the OpenAI request path. TTFT always has `stream="true"`.
+- For cancellations, `stage` is `queued`, `routing`, `prefill`, `decode`, or `streaming`.
 - For stage gauges and durations, `stage` is `preprocess`, `route`, `prefill_dispatch`, or `decode_dispatch`.
 
 ## Good to know
 
-- A request counts once across retries and parallel prefill and decode work. Streaming requests stay active until the response ends or the client disconnects.
+- All five routes report request, cancellation and stage metrics. Upstream errors and timeouts do not count as client cancellations.
 - Only the three OpenAI routes report TTFT and token usage. TTFT excludes requests with `echo=true`. Token metrics require a successful response with usage.
 - Prefill and decode dispatch can overlap. Decode dispatch ends when response headers arrive. Use engine metrics for KV transfer and GPU timing.
 - Prefill bypass records only decode dispatch. A retry through both workers records its own dispatches and handoff.

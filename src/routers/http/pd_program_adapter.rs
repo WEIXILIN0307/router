@@ -313,10 +313,13 @@ impl PdProgramRuntime {
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        tokio::time::timeout(self.queue_timeout, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
-            .map_err(|_| ScheduleError::NoTargets)
+        request_metrics::admission_wait(
+            tokio::time::timeout(self.queue_timeout, gate.acquire_owned()),
+            None,
+        )
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?
+        .map_err(|_| ScheduleError::NoTargets)
     }
 }
 

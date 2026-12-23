@@ -295,6 +295,18 @@ async fn http_gauge_follows_grpc_to_http_replacement() {
     .await;
 }
 
+async fn expect_cancel(metrics: &Metrics, stage: &str, all: f64) {
+    metrics
+        .wait(&format!("{stage} cancellation"), |scrape| {
+            sample(scrape, "active_requests", &[]) == 0.
+                && sample(scrape, "requests_cancelled_total", &[("stage", stage)]) == 1.
+        })
+        .await;
+    let scrape = metrics.scrape();
+    assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), all);
+    assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
+}
+
 async fn ordinary(metrics: &Metrics) {
     let mut worker = Worker::start().await;
     let router = router(config(RoutingMode::Regular {
@@ -388,7 +400,7 @@ async fn ordinary(metrics: &Metrics) {
     assert_eq!(sample(&scrape, "input_tokens_count", &[route]), 2.);
     assert_eq!(sample(&scrape, "output_tokens_count", &[route]), 2.);
 
-    // Dropping a live stream releases the request.
+    // Streaming client disconnect attributes once to `streaming`.
     let request = post(
         &router,
         COMPLETIONS,
@@ -396,11 +408,7 @@ async fn ordinary(metrics: &Metrics) {
     );
     let _tx = stream_reply(worker.call().await);
     drop(request.await.unwrap());
-    metrics
-        .wait("stream disconnect", |s| {
-            sample(s, "active_requests", &[]) == 0.
-        })
-        .await;
+    expect_cancel(metrics, "streaming", 1.).await;
 }
 
 async fn chat_and_responses(metrics: &Metrics) {
@@ -493,6 +501,58 @@ async fn chat_and_responses(metrics: &Metrics) {
     );
 }
 
+async fn queue_and_routing_cancellation(metrics: &Metrics) {
+    let mut worker = Worker::start().await;
+    let mode = RoutingMode::Regular {
+        worker_urls: vec![worker.server.url.clone()],
+    };
+    let (queue, mut pending) = mpsc::channel(1);
+    let queued_router = router_with_queue(
+        RouterConfig {
+            max_concurrent_requests: 0,
+            ..config(mode.clone())
+        },
+        Some(queue),
+    )
+    .await;
+
+    let request = post(
+        &queued_router,
+        COMPLETIONS,
+        json!({"model":"test-model","prompt":"queued"}),
+    );
+    let _queued = pending.recv().await.unwrap();
+    request.abort();
+    let _ = request.await;
+    expect_cancel(metrics, "queued", 1.).await;
+
+    // Cache-aware render RPC holds routing open before worker dispatch.
+    let routing_router = router(RouterConfig {
+        policy: PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 10,
+            balance_rel_threshold: 2.,
+            eviction_interval_secs: 120,
+            max_tree_size: 1000,
+        },
+        ..config(mode)
+    })
+    .await;
+    let request = post(
+        &routing_router,
+        COMPLETIONS,
+        json!({"model":"test-model","prompt":"routing"}),
+    );
+    let _render = worker.call().await;
+    assert_eq!(
+        sample(&metrics.scrape(), "stage_requests", &[("stage", "route")]),
+        1.
+    );
+    request.abort();
+    let _ = request.await;
+    expect_cancel(metrics, "routing", 2.).await;
+}
+
 fn completion_reply() -> Response {
     Json(json!({"choices":[{"text":"ok"}],"usage":{"prompt_tokens":6,"completion_tokens":2}}))
         .into_response()
@@ -562,6 +622,7 @@ async fn mooncake_counts_only_the_first_failed_leg() {
                 (i + 1) as f64
             );
             assert_eq!(sample(&scrape, "pd_handoff_total", &[]), (i + 1) as f64);
+            assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 0.);
         }
 
         // A malformed 200 from Prefill fails before the draining Decode returns.
@@ -625,6 +686,7 @@ async fn decode_stream_timeout_after_headers_counts_once() {
         );
         assert_eq!(sample(&scrape, "pd_handoff_total", &[]), 1.);
         assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
+        assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 0.);
     })
     .await;
 }
@@ -710,6 +772,27 @@ async fn pd(metrics: &Metrics) {
     );
     assert_eq!(sample(&scrape, "stage_requests", &[]), 0.);
 
+    // Cancellation while both P and D are active attributes to `prefill`.
+    let request = post(&router, COMPLETIONS, request_body());
+    let (_p, _d) = tokio::join!(prefill.call(), decode.call());
+    request.abort();
+    let _ = request.await;
+    expect_cancel(metrics, "prefill", 1.).await;
+
+    // Cancellation after P completes attributes to `decode`.
+    let request = post(&router, COMPLETIONS, request_body());
+    let (p, _d) = tokio::join!(prefill.call(), decode.call());
+    p.respond.send(prefill_reply(COMPLETIONS)).unwrap();
+    metrics
+        .wait("decode after prefill", |scrape| {
+            sample(scrape, "stage_requests", &[("stage", "prefill_dispatch")]) == 0.
+                && sample(scrape, "stage_requests", &[("stage", "decode_dispatch")]) == 1.
+        })
+        .await;
+    request.abort();
+    let _ = request.await;
+    expect_cancel(metrics, "decode", 2.).await;
+
     // Unobserved payloads settle on clean, non-empty EOF without token samples.
     for (path, body, reply) in [
         (
@@ -746,7 +829,7 @@ async fn pd(metrics: &Metrics) {
         assert_eq!(sample(&after, "active_requests", &[]), 0.);
     }
 
-    // Each unsuccessful response has a single handoff outcome.
+    // Handoff error outcomes do not count as cancellations.
     for (status, result) in [
         (StatusCode::BAD_REQUEST, "rejected"),
         (StatusCode::GATEWAY_TIMEOUT, "timeout"),
@@ -762,6 +845,7 @@ async fn pd(metrics: &Metrics) {
             sample(&scrape, "pd_handoff_total", &[("result", result)]),
             1.
         );
+        assert_eq!(sample(&scrape, "requests_cancelled_total", &[]), 2.);
         assert_eq!(sample(&scrape, "active_requests", &[]), 0.);
     }
 
@@ -859,8 +943,9 @@ async fn program_queue_pauses_route_stage(metrics: &Metrics) {
     second.abort();
     let _ = second.await;
     metrics
-        .wait("queued program dropped", |s| {
+        .wait("queued program cancellation", |s| {
             sample(s, "active_requests", &[]) == 1.
+                && sample(s, "requests_cancelled_total", &[("stage", "queued")]) == 1.
         })
         .await;
 
@@ -1023,6 +1108,11 @@ async fn completion_stream_retry_and_disconnect() {
 #[tokio::test]
 async fn chat_and_responses_ttft_and_usage() {
     run_scenario(chat_and_responses).await;
+}
+
+#[tokio::test]
+async fn cancellation_before_dispatch() {
+    run_scenario(queue_and_routing_cancellation).await;
 }
 
 #[tokio::test]

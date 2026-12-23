@@ -63,6 +63,10 @@ pub fn init_metrics() {
         "vllm_router_active_requests",
         "Active HTTP inference requests by registered worker model, including queueing and streaming"
     );
+    describe_counter!(
+        "vllm_router_requests_cancelled_total",
+        "HTTP inference requests abandoned by the client, counted once at the outstanding stage"
+    );
     describe_histogram!(
         "vllm_router_ttft_seconds",
         "Router-side time to first generated output in seconds, including queueing and Router overhead"
