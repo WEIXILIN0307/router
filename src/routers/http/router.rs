@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use super::request_metrics;
+use super::request_metrics::{self, Stage};
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -2417,6 +2417,8 @@ impl Router {
             _ => None,
         };
 
+        request_metrics::end_preprocess();
+
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
         // failed optional preparation must leave the HTTP stream untouched.
@@ -2523,18 +2525,21 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
+                let mut routing_stage = request_metrics::stage(Stage::Route);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
-                let program_completion = match self
-                    .acquire_program_completion(
+                let program_completion = match request_metrics::admission_wait(
+                    self.acquire_program_completion(
                         headers,
                         typed_req,
                         model_id,
                         route,
                         arrival,
-                    )
-                    .await
+                    ),
+                    routing_stage.as_mut(),
+                )
+                .await
                 {
                     Ok(completion) => completion,
                     Err(error) => return Self::schedule_error_response(error),
@@ -2719,6 +2724,7 @@ impl Router {
                 let dispatch_span = decision_trace.as_ref().map_or_else(Span::none, |trace| {
                     trace.dispatch_span(KvDecisionStage::Regular)
                 });
+                drop(routing_stage);
                 request_metrics::worker(worker.as_ref());
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
@@ -4236,6 +4242,9 @@ impl RouterTrait for Router {
         debug!("Transparent proxy: routing {} {} to backend", method, path);
         let start = Instant::now();
 
+        request_metrics::pause_preprocess();
+        let mut routing_stage = request_metrics::stage(Stage::Route);
+
         // Select a worker (filter by availability like select_worker_for_model)
         let model_id = body.get("model").and_then(serde_json::Value::as_str);
         let routing_model = model_id.filter(|model| self.worker_registry.has_model(model));
@@ -4322,15 +4331,17 @@ impl RouterTrait for Router {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
         let program_completion = if *method == Method::POST {
-            match self
-                .acquire_program_completion_from_payload(
+            match request_metrics::admission_wait(
+                self.acquire_program_completion_from_payload(
                     headers,
                     Some(&body),
                     model_id,
                     path,
                     request_text.as_deref().unwrap_or_default(),
-                )
-                .await
+                ),
+                routing_stage.as_mut(),
+            )
+            .await
             {
                 Ok(completion) => completion,
                 Err(error) => {
@@ -4466,6 +4477,12 @@ impl RouterTrait for Router {
                 .into_response();
         };
         request_metrics::worker(worker.as_ref());
+        if request_metrics::active() {
+            request_metrics::end_preprocess();
+            drop(routing_stage);
+        } else if let Some(stage) = routing_stage {
+            stage.discard();
+        }
         let url = worker.endpoint_url(path);
 
         let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());

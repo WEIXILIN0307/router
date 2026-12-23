@@ -1,4 +1,4 @@
-use super::request_metrics;
+use super::request_metrics::{self, Stage as MetricStage};
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -1814,6 +1814,8 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
+        request_metrics::end_preprocess();
+        let mut routing_stage = request_metrics::stage(MetricStage::Route);
         let streaming = request
             .get("stream")
             .and_then(Value::as_bool)
@@ -1835,12 +1837,19 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
-            .await
+        let completion = match request_metrics::admission_wait(
+            runtime.acquire(headers, &request, path, &decode_targets),
+            routing_stage.as_mut(),
+        )
+        .await
         {
             Ok(Some(completion)) => completion,
-            Ok(None) => return None,
+            Ok(None) => {
+                if let Some(stage) = routing_stage {
+                    stage.discard();
+                }
+                return None;
+            }
             Err(error) => return Some(pd_program_adapter::error_response(error)),
         };
         // Transfer addresses and block IDs can only come from registered engines.
@@ -1909,6 +1918,7 @@ impl VllmPDRouter {
                         &self.pd_router.pd_load,
                         decode_worker.clone(),
                         prefill_trace.clone(),
+                        &mut routing_stage,
                     )
                     .await
                     {
@@ -1947,6 +1957,7 @@ impl VllmPDRouter {
                 "No feasible registered P/D pair",
             ));
         };
+        drop(routing_stage);
         let permit = match runtime.reserve_prefill(&prefill_id).await {
             Ok(permit) => permit,
             Err(error) => {
@@ -2209,6 +2220,7 @@ impl VllmPDRouter {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Response {
+        let routing_stage = request_metrics::stage(MetricStage::Route);
         let (
             prefill_worker,
             decode_worker,
@@ -2229,6 +2241,7 @@ impl VllmPDRouter {
                 return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
             }
         };
+        drop(routing_stage);
         // The admission-time decode pick is provisional when the commitment is
         // deferred: it seeds the request id and the Prefill parameters only.
         let commit = attempt.decode_pending_commit().then(|| {
@@ -2891,6 +2904,7 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        let prefill_stage = request_metrics::stage(MetricStage::PrefillDispatch);
         let prefill_response = async {
             otel_http::prepare_client_request(
                 prefill_request_builder.json(&prefill_request),
@@ -2918,6 +2932,7 @@ impl VllmPDRouter {
             .await;
         // Program permits cover successful Prefill body consumption, not Decode.
         drop(prefill_permit);
+        drop(prefill_stage);
         let prefill_bytes = finished_prefill?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
@@ -2942,6 +2957,7 @@ impl VllmPDRouter {
         // target can be chosen against live state without delaying dispatch:
         // the decode request body is built from this same response.
         if let Some(commit) = commit {
+            let _routing_stage = request_metrics::stage(MetricStage::Route);
             let pinned = self.prefill_pinned_to_provisional(
                 prefill_worker.as_ref(),
                 Some(&prefill_response_json),
@@ -3439,11 +3455,18 @@ impl VllmPDRouter {
     {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
+        // A pending leg may move into a drain task without the request's task-local state.
+        let prefill_stage = request_metrics::stage(MetricStage::PrefillDispatch);
+        let decode_stage = request_metrics::stage(MetricStage::DecodeDispatch);
         let mut p = Box::pin(async move {
+            let _stage = prefill_stage;
             let _permit = prefill_permit;
             Self::consume_prefill_response(prefill.await, &base, &pending).await
         });
-        let mut d = Box::pin(decode);
+        let mut d = Box::pin(async move {
+            let _stage = decode_stage;
+            decode.await
+        });
         let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
             result = &mut d => {
@@ -3583,6 +3606,7 @@ impl VllmPDRouter {
             .await
         } else {
             let prefill_fut = async {
+                let _stage = request_metrics::stage(MetricStage::PrefillDispatch);
                 let _permit = prefill_permit;
                 self.finish_prefill_response(
                     prefill.await,
@@ -3593,7 +3617,11 @@ impl VllmPDRouter {
                 .await
             };
             // Only expand the optional JSON once both legs have completed.
-            prefill_first(prefill_fut, decode)
+            let decode_fut = async {
+                let _stage = request_metrics::stage(MetricStage::DecodeDispatch);
+                decode.await
+            };
+            prefill_first(prefill_fut, decode_fut)
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };
@@ -4241,12 +4269,14 @@ impl RouterTrait for VllmPDRouter {
         );
 
         // Body is already a serde_json::Value, use it directly
+        request_metrics::end_preprocess();
         let request_json = body;
 
         if self.use_discovery {
             // Discovery mode - use vLLM-specific two-stage processing
             self.process_vllm_request(request_json, path, headers).await
         } else {
+            let routing_stage = request_metrics::stage(MetricStage::Route);
             // Direct URL mode - use worker registry, filtered by availability
             let all_prefill = self.pd_router.worker_registry.get_prefill_workers();
             let prefill_workers: Vec<Arc<dyn Worker>> = all_prefill
@@ -4302,6 +4332,7 @@ impl RouterTrait for VllmPDRouter {
             let decode_idx = selection.decode.worker_index;
 
             let prefill_worker = &prefill_workers[prefill_idx];
+            drop(routing_stage);
             let decode_worker = &decode_workers[decode_idx];
 
             // Mirrors the discovery path: a deferred commitment re-selects the

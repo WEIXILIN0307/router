@@ -1,6 +1,6 @@
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::time::Duration;
-use vllm_router_rs::metrics::init_metrics;
+use vllm_router_rs::metrics::{build_prometheus_recorder, init_metrics};
 
 pub struct Metrics(PrometheusHandle);
 
@@ -27,7 +27,7 @@ impl Metrics {
 // Tokio's current-thread runtime keeps the router and its workers on the
 // same thread as the test's local recorder.
 pub async fn run_scenario(scenario: impl AsyncFnOnce(&Metrics)) {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let recorder = build_prometheus_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
     init_metrics();
     let metrics = Metrics(recorder.handle());
