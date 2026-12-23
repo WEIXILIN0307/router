@@ -67,6 +67,14 @@ pub fn init_metrics() {
         "vllm_router_ttft_seconds",
         "Router-side time to first generated output in seconds, including queueing and Router overhead"
     );
+    describe_histogram!(
+        "vllm_router_input_tokens",
+        "Input tokens from final usage of successful HTTP inference responses"
+    );
+    describe_histogram!(
+        "vllm_router_output_tokens",
+        "Output tokens from final usage of successful HTTP inference responses"
+    );
     describe_gauge!(
         "vllm_router_stage_requests",
         "HTTP inference requests currently in each Router stage (P/D dispatch legs can overlap)"
@@ -661,15 +669,33 @@ pub fn build_prometheus_recorder() -> metrics_exporter_prometheus::PrometheusRec
     configure_prometheus_buckets(PrometheusBuilder::new()).build_recorder()
 }
 
-fn set_http_inference_buckets(builder: PrometheusBuilder) -> PrometheusBuilder {
-    builder
-        .set_buckets_for_metric(
-            Matcher::Full("vllm_router_ttft_seconds".into()),
+fn set_http_inference_buckets(mut builder: PrometheusBuilder) -> PrometheusBuilder {
+    for (name, buckets) in [
+        (
+            "vllm_router_ttft_seconds",
             &[
                 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60., 120.,
+            ][..],
+        ),
+        (
+            "vllm_router_input_tokens",
+            &[
+                0., 16., 32., 64., 128., 256., 512., 1024., 2048., 4096., 8192., 16384., 32768.,
+                65536., 131072.,
             ],
-        )
-        .expect("failed to set TTFT buckets")
+        ),
+        (
+            "vllm_router_output_tokens",
+            &[
+                0., 1., 4., 16., 32., 64., 128., 256., 512., 1024., 2048., 4096., 8192., 16384.,
+            ],
+        ),
+    ] {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full(name.into()), buckets)
+            .unwrap_or_else(|error| panic!("failed to set buckets for {name}: {error}"));
+    }
+    builder
 }
 
 fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuilder {

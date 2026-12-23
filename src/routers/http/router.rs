@@ -2,7 +2,7 @@ use super::completion_route::{prepare_completion_route, reject_full_report, Comp
 use super::program_adapter::{
     prepare_stream_usage_body, settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd,
 };
-use super::request_metrics::{self, Stage};
+use super::request_metrics::{self, ProducerEvidence, Stage};
 use super::response_usage::{observe_json_response, observe_json_stream, observe_unavailable};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
@@ -3225,10 +3225,9 @@ impl Router {
 
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
-            if strip_usage {
-                // Filtering the injected usage changes the body length. Let
-                // the HTTP server frame the stream instead of forwarding the
-                // upstream length for a body we no longer send verbatim.
+            if strip_usage || stages_on {
+                // Usage filtering and injected stage diagnostics can change
+                // the body length.
                 response_headers.remove(CONTENT_LENGTH);
             }
             // Ensure we set the correct content-type for SSE
@@ -3242,6 +3241,8 @@ impl Router {
                 super::usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
+            let evidence = ProducerEvidence::current();
+            let producer_evidence = evidence.clone();
             let (mut producer_output_frame, output_frame) = if completion_echo.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
@@ -3311,6 +3312,7 @@ impl Router {
                                         RouterMetrics::record_agent_aware_usage_filter_error();
                                         warn!(event = "token_fact_usage_filter_failed", error);
                                         stream_succeeded = false;
+                                        ProducerEvidence::fail(producer_evidence.as_ref());
                                         forward.fail(error.to_string());
                                         break;
                                     }
@@ -3334,17 +3336,22 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
+                            ProducerEvidence::fail(producer_evidence.as_ref());
                             forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
                 }
-                if let Some(tail) = usage_stripper
-                    .as_mut()
-                    .filter(|_| stream_succeeded)
-                    .and_then(SseUsageStripper::finish)
-                {
-                    stream_succeeded = forward.send(tail).await == HandOff::Sent;
+                if let Some(stripper) = usage_stripper.as_mut().filter(|_| stream_succeeded) {
+                    let tail = stripper.finish();
+                    if let (Some(evidence), Some(usage)) =
+                        (&producer_evidence, stripper.stripped_usage())
+                    {
+                        evidence.hidden_usage(usage);
+                    }
+                    if let Some(tail) = tail {
+                        stream_succeeded = forward.send(tail).await == HandOff::Sent;
+                    }
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
@@ -3356,6 +3363,9 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
+            if let Some(evidence) = evidence {
+                response.extensions_mut().insert(evidence);
+            }
             hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
         } else {
             // For requests without load tracking, just stream
@@ -3364,6 +3374,7 @@ impl Router {
             // Ensure we set the correct content-type for SSE
             response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             if stages_on {
+                response_headers.remove(CONTENT_LENGTH);
                 let header_stages = http_stages_json(http_ttfb_ms, http_ttfb_ms);
                 insert_router_stages(&mut response_headers, &header_stages);
             }
@@ -3371,6 +3382,8 @@ impl Router {
             let stream = res.bytes_stream();
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
+            let evidence = ProducerEvidence::current();
+            let producer_evidence = evidence.clone();
             let completion = if status.is_success() {
                 program_completion
             } else {
@@ -3411,6 +3424,7 @@ impl Router {
                         }
                         Err(e) => {
                             stream_succeeded = false;
+                            ProducerEvidence::fail(producer_evidence.as_ref());
                             forward.fail(format!("Stream error: {}", e));
                             break;
                         }
@@ -3426,6 +3440,9 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
+            if let Some(evidence) = evidence {
+                response.extensions_mut().insert(evidence);
+            }
             response
         }
     }
@@ -4722,6 +4739,8 @@ impl RouterTrait for Router {
                     );
                     let (forward, body_stream) =
                         sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
+                    let evidence = ProducerEvidence::current();
+                    let producer_evidence = evidence.clone();
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
                     streaming_producer = Some(tokio::spawn(async move {
@@ -4743,6 +4762,7 @@ impl RouterTrait for Router {
                                 }
                                 Err(error) => {
                                     stream_ok = false;
+                                    ProducerEvidence::fail(producer_evidence.as_ref());
                                     forward.fail(format!("Stream error: {error}"));
                                     break;
                                 }
@@ -4752,6 +4772,9 @@ impl RouterTrait for Router {
                             completion.finish_http_stream(stream_ok, stream_end);
                         }
                     }));
+                    if let Some(evidence) = evidence {
+                        response_builder = response_builder.extension(evidence);
+                    }
                     response_builder
                         .body(Body::from_stream(body_stream))
                         .unwrap_or_else(|error| {
