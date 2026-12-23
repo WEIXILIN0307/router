@@ -84,6 +84,25 @@ pub(super) struct PdWarmRemoteRuntime {
     loss_epoch: std::sync::atomic::AtomicU64,
     event_tracking: std::sync::atomic::AtomicBool,
 }
+/// Single mapping from internal warm-remote diagnostic counters to the bounded
+/// `vllm_router_warm_remote_total{result}` Prometheus label set so the two
+/// accounting views cannot drift.
+fn warm_remote_result(counter: &str) -> Option<&'static str> {
+    match counter {
+        "warm_external_read" => Some("hit"),
+        "candidate_miss"
+        | "candidate_rejected"
+        | "source_epoch_rejected"
+        | "expired_before_read"
+        | "warm_skipped_pressure"
+        | "calibrated_cold_preferred"
+        | "warm_local_cache_hit"
+        | "warm_read_cold_retry" => Some("miss"),
+        "candidate_invalidated" => Some("invalidated"),
+        _ => None,
+    }
+}
+
 impl PdWarmRemoteRuntime {
     pub fn new(config: PdProgramSchedulingConfig) -> Self {
         Self {
@@ -107,9 +126,34 @@ impl PdWarmRemoteRuntime {
             self.invalidate_all();
         }
     }
+    fn record_counter(warm_enabled: bool, state: &mut WarmRemoteState, key: &'static str) {
+        *state.counters.entry(key).or_default() += 1;
+        if warm_enabled {
+            if let Some(result) = warm_remote_result(key) {
+                metrics::counter!("vllm_router_warm_remote_total", "result" => result).increment(1);
+            }
+        }
+    }
     fn count(&self, key: &'static str) {
         let mut s = self.state.lock();
-        *s.counters.entry(key).or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, key);
+    }
+    fn record_warm_feedback(&self, feedback: Option<&Value>, profile: &str) {
+        let Some(f) = feedback else {
+            return;
+        };
+        let external = f
+            .get("external_cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.count(if external > 0 {
+            "warm_external_read"
+        } else {
+            "warm_local_cache_hit"
+        });
+        if external > 0 {
+            self.read_outcome_in_profile(true, profile);
+        }
     }
     pub fn diagnostics(&self) -> Value {
         let s = self.state.lock();
@@ -162,17 +206,24 @@ impl PdWarmRemoteRuntime {
             .entry((base.to_string(), rank))
             .or_default();
         *revision = revision.wrapping_add(1);
+        let before = s.candidates.len();
         s.candidates.retain(|_, c| {
             c.source.base_url != base || rank.is_some_and(|r| c.source.dp_rank.unwrap_or(0) != r)
         });
-        *s.counters.entry("source_invalidated").or_default() += 1;
+        if s.candidates.len() < before {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
+        Self::record_counter(self.config.warm_remote, &mut s, "source_invalidated");
     }
     pub fn invalidate_all(&self) {
         let mut s = self.state.lock();
         s.invalidation_revision = s.invalidation_revision.wrapping_add(1);
+        if !s.candidates.is_empty() {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
         s.candidates.clear();
         s.identities.clear();
-        *s.counters.entry("event_loss").or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, "event_loss");
     }
     fn revision_for(&self, target: &ProgramTarget) -> (u64, u64, u64) {
         let state = self.state.lock();
@@ -190,8 +241,21 @@ impl PdWarmRemoteRuntime {
     }
     pub fn retain_sources(&self, targets: &[ProgramTarget]) {
         let mut s = self.state.lock();
-        s.candidates
-            .retain(|_, c| c.expires > Instant::now() && targets.contains(&c.source));
+        let now = Instant::now();
+        let mut removed_live_source = false;
+        s.candidates.retain(|_, c| {
+            if c.expires <= now {
+                return false;
+            }
+            let retain = targets.contains(&c.source);
+            removed_live_source |= !retain;
+            retain
+        });
+        // Both the sweep and KV events remove candidates under this lock.
+        // Only the path that actually removes candidate state records it.
+        if removed_live_source {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_invalidated");
+        }
         s.source_revisions.retain(|(base, rank), _| {
             targets
                 .iter()
@@ -212,7 +276,10 @@ impl PdWarmRemoteRuntime {
     ) -> Option<Candidate> {
         self.refresh_loss();
         let mut s = self.state.lock();
-        let c = s.candidates.remove(dispatch.program())?;
+        let Some(c) = s.candidates.remove(dispatch.program()) else {
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_miss");
+            return None;
+        };
         let expiry_ok = c.expires
             > Instant::now()
                 + Duration::from_secs_f64(
@@ -236,11 +303,11 @@ impl PdWarmRemoteRuntime {
             } else {
                 "candidate_rejected_placement"
             };
-            *s.counters.entry(reason).or_default() += 1;
-            *s.counters.entry("candidate_rejected").or_default() += 1;
+            Self::record_counter(self.config.warm_remote, &mut s, reason);
+            Self::record_counter(self.config.warm_remote, &mut s, "candidate_rejected");
             return None;
         }
-        *s.counters.entry("candidate_claimed").or_default() += 1;
+        Self::record_counter(self.config.warm_remote, &mut s, "candidate_claimed");
         Some(c)
     }
     fn read_outcome(&self, success: bool) {
@@ -940,21 +1007,11 @@ pub(super) async fn execute(
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err("P response instance epoch mismatch".into());
             }
-            if let Some(f) = value.pointer("/kv_transfer_params/pd_feedback") {
-                let external = f
-                    .get("external_cached_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if route == PdPath::WarmRemote {
-                    warm_remote.count(if external > 0 {
-                        "warm_external_read"
-                    } else {
-                        "warm_local_cache_hit"
-                    });
-                    if external > 0 {
-                        warm_remote.read_outcome_in_profile(true, &de.profile);
-                    }
-                }
+            if route == PdPath::WarmRemote {
+                warm_remote.record_warm_feedback(
+                    value.pointer("/kv_transfer_params/pd_feedback"),
+                    &de.profile,
+                );
             }
             let mut params = value["kv_transfer_params"].clone();
             params["do_remote_prefill"] = json!(true);
@@ -1702,6 +1759,113 @@ mod tests {
             },
         );
         (runtime, next)
+    }
+
+    #[test]
+    fn source_sweep_and_kv_event_count_the_same_removal_once() {
+        for event_first in [true, false] {
+            let (mut runtime, _) = runtime_with_candidate();
+            runtime.config.warm_remote = true;
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            metrics::with_local_recorder(&recorder, || {
+                if event_first {
+                    runtime.invalidate_target("http://d", Some(0));
+                }
+                runtime.retain_sources(&[]);
+                runtime.retain_sources(&[]);
+                runtime.invalidate_target("http://d", Some(0));
+            });
+            assert!(runtime.state.lock().candidates.is_empty());
+            assert!(recorder
+                .handle()
+                .render()
+                .lines()
+                .any(|line| line == "vllm_router_warm_remote_total{result=\"invalidated\"} 1"));
+        }
+    }
+
+    #[test]
+    fn rejected_and_skipped_candidates_map_to_miss_not_invalidated() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            // Prefix mismatch rejects the candidate in claim() -> miss.
+            assert!(runtime.claim(&dispatch, &[9, 9, 9], [7; 32]).is_none());
+            // Lookup with no candidate -> miss.
+            assert!(runtime.claim(&dispatch, &[1, 2, 3], [7; 32]).is_none());
+            // Source epoch rejection, expiry before read, pressure/cost skip -> miss.
+            runtime.count("source_epoch_rejected");
+            runtime.count("expired_before_read");
+            runtime.count("warm_skipped_pressure");
+            runtime.count("calibrated_cold_preferred");
+            runtime.count("warm_local_cache_hit");
+            runtime.count("warm_read_cold_retry");
+            // Verified external read -> hit.
+            runtime.count("warm_external_read");
+        });
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 8"#),
+            "{scrape}"
+        );
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="hit"} 1"#),
+            "{scrape}"
+        );
+        assert!(!scrape.contains(r#"result="invalidated""#), "{scrape}");
+    }
+
+    #[test]
+    fn warm_feedback_defaults_missing_external_tokens_to_miss_and_omits_absent_feedback() {
+        let (mut runtime, _) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.record_warm_feedback(None, "p");
+            runtime.record_warm_feedback(Some(&Value::Null), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": "3"})), "p");
+            runtime.record_warm_feedback(Some(&json!({"local_cached_tokens": 4})), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 0})), "p");
+            runtime.record_warm_feedback(Some(&json!({"external_cached_tokens": 3})), "p");
+        });
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 4"#),
+            "{scrape}"
+        );
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="hit"} 1"#),
+            "{scrape}"
+        );
+    }
+
+    #[test]
+    fn sweep_does_not_count_expiry_as_source_invalidation() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        runtime
+            .state
+            .lock()
+            .candidates
+            .get_mut(dispatch.program())
+            .unwrap()
+            .expires = Instant::now();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || runtime.retain_sources(&[]));
+        assert!(runtime.state.lock().candidates.is_empty());
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("vllm_router_warm_remote_total"));
     }
     #[test]
     fn lease_is_single_use_and_prefix_must_be_exact() {

@@ -669,6 +669,75 @@ impl WarmHttpRouter {
 }
 
 #[tokio::test]
+async fn scrape_warm_remote_outcomes_through_http_router() {
+    run_scenario(async |metrics| {
+        let router = WarmHttpRouter::start(false, 0.0).await;
+        // Turn 1 misses and publishes; Turn 2 reads warm (hit). Both fixed-length
+        // JSON turns preserve upstream Content-Length while settling warm state.
+        for (turn, prompt, expected) in
+            [(0, vec![1, 2, 3], [1, 0, 0]), (1, next_prompt(), [1, 1, 0])]
+        {
+            let response = router
+                .post(&prompt, false)
+                .await
+                .error_for_status()
+                .unwrap();
+            let content_length: usize = response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .expect("fixed-length Program P/D JSON response must preserve Content-Length")
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = response.bytes().await.unwrap();
+            assert_eq!(body.len(), content_length);
+
+            let scrape = metrics.scrape();
+            for (result, count) in ["miss", "hit", "invalidated"].into_iter().zip(expected) {
+                assert_eq!(
+                    sample(&scrape, "warm_remote_total", &[("result", result)]),
+                    count as f64,
+                    "turn {}, warm_remote result {result}: {scrape}",
+                    turn + 1,
+                );
+            }
+            assert_eq!(
+                sample(
+                    &scrape,
+                    "stage_duration_seconds_count",
+                    &[("stage", "route")]
+                ),
+                (turn + 1) as f64,
+                "{scrape}"
+            );
+        }
+
+        // Removing the decode worker purges the retained candidate -> invalidated.
+        let mut remove = url::Url::parse(&format!("{}/remove_worker", router.base)).unwrap();
+        remove
+            .query_pairs_mut()
+            .append_pair("url", &router.decode.url);
+        router
+            .client
+            .post(remove)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let labels = [("result", "invalidated")];
+        let scrape = metrics
+            .wait("worker removal", |s| {
+                sample(s, "warm_remote_total", &labels) >= 1.
+            })
+            .await;
+        assert_eq!(sample(&scrape, "warm_remote_total", &labels), 1.);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn warm_remote_decode_dispatch_ends_at_headers() {
     run_scenario(async |metrics| {
         let router = WarmHttpRouter::start(true, 0.0).await;

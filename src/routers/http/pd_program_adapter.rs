@@ -2,6 +2,7 @@
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::{ProgramCompletion, StreamEnd};
+use super::request_metrics;
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
@@ -706,7 +707,15 @@ fn track_response_inner(
         .map_or(PdTrackedBody::MAX_BUFFER, |context| {
             context.response_buffer_limit()
         });
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    let remaining_bytes = if streaming {
+        None
+    } else {
+        request_metrics::content_length(&parts.headers)
+    };
+    if success_status && remaining_bytes.is_none_or(|len| len == 0) {
+        parts.extensions.insert(request_metrics::RequiresBodyEof);
+    }
     Response::from_parts(
         parts,
         Body::from_stream(PdTrackedBody {
@@ -718,6 +727,8 @@ fn track_response_inner(
             success_status,
             terminal: false,
             failed: false,
+            settled: false,
+            remaining_bytes,
             buffer_overflow: false,
             skipping_oversized_line: false,
             buffer: Vec::new(),
@@ -737,6 +748,8 @@ struct PdTrackedBody {
     success_status: bool,
     terminal: bool,
     failed: bool,
+    settled: bool,
+    remaining_bytes: Option<u64>,
     buffer_overflow: bool,
     skipping_oversized_line: bool,
     buffer: Vec<u8>,
@@ -806,9 +819,48 @@ impl PdTrackedBody {
     }
 }
 
+impl PdTrackedBody {
+    fn finish_stream(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if self.streaming {
+            let tail = std::mem::take(&mut self.buffer);
+            self.observe_line(&tail);
+        } else {
+            self.completion.observe_json(&self.buffer);
+            if let Ok(value) = serde_json::from_slice::<Value>(&self.buffer) {
+                if value.get("error").is_some() {
+                    self.failed = true;
+                }
+                if let Some(warm_remote) = &mut self.warm_remote {
+                    warm_remote.observe(&value);
+                }
+            }
+        }
+        // An Anthropic stream has no `[DONE]`. Its `message_stop` is
+        // checked by the completion's SSE observer below, which frames
+        // events as a client does (blank line, CR/LF/CRLF endings).
+        let terminal = self.terminal || matches!(self.stream_end, StreamEnd::AnthropicMessageStop);
+        let success = self.success_status && !self.failed && (!self.streaming || terminal);
+        let completion = self.completion.clone();
+        if let Some(mut warm_remote) = self.warm_remote.take() {
+            warm_remote.finish(success, &completion);
+        }
+        // The completion's own SSE observer checks the terminal event
+        // with full SSE framing (a `message_stop` needs its blank line).
+        let stream_end = self.stream_end;
+        self.completion.finish_http_stream(success, stream_end);
+    }
+}
+
 impl Drop for PdTrackedBody {
     fn drop(&mut self) {
-        self.completion.finish(false);
+        if !self.settled {
+            self.settled = true;
+            self.completion.finish(false);
+        }
     }
 }
 
@@ -818,42 +870,22 @@ impl Stream for PdTrackedBody {
         match self.inner.poll_next_unpin(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
                 self.observe(&bytes);
+                request_metrics::consume_bytes(&mut self.remaining_bytes, bytes.len());
+                if self.remaining_bytes == Some(0) {
+                    self.finish_stream();
+                }
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(Some(Err(error))) => {
                 self.failed = true;
-                self.completion.finish(false);
+                if !self.settled {
+                    self.settled = true;
+                    self.completion.finish(false);
+                }
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                if self.streaming {
-                    let tail = std::mem::take(&mut self.buffer);
-                    self.observe_line(&tail);
-                } else {
-                    self.completion.observe_json(&self.buffer);
-                    if let Ok(value) = serde_json::from_slice::<Value>(&self.buffer) {
-                        if value.get("error").is_some() {
-                            self.failed = true;
-                        }
-                        if let Some(warm_remote) = &mut self.warm_remote {
-                            warm_remote.observe(&value);
-                        }
-                    }
-                }
-                // An Anthropic stream has no `[DONE]`. Its `message_stop` is
-                // checked by the completion's SSE observer below, which frames
-                // events as a client does (blank line, CR/LF/CRLF endings).
-                let terminal =
-                    self.terminal || matches!(self.stream_end, StreamEnd::AnthropicMessageStop);
-                let success = self.success_status && !self.failed && (!self.streaming || terminal);
-                let completion = self.completion.clone();
-                if let Some(mut warm_remote) = self.warm_remote.take() {
-                    warm_remote.finish(success, &completion);
-                }
-                // The completion's own SSE observer checks the terminal event
-                // with full SSE framing (a `message_stop` needs its blank line).
-                let stream_end = self.stream_end;
-                self.completion.finish_http_stream(success, stream_end);
+                self.finish_stream();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -1303,5 +1335,32 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fixed_length_non_streaming_tracked_body_settles_without_eof_poll() {
+        let (scheduler, completion) = completion().await;
+        let payload = br#"{"usage":{"prompt_tokens":110,"completion_tokens":8}}"#;
+        let response = track_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_LENGTH, payload.len().to_string())
+                .body(Body::from_stream(futures_util::stream::once(async move {
+                    Ok::<_, axum::Error>(Bytes::from_static(payload))
+                })))
+                .unwrap(),
+            completion,
+            false,
+            "/v1/completions",
+        );
+        // Simulate Hyper stopping after Content-Length bytes without polling for None.
+        let mut stream = response.into_body().into_data_stream();
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert_eq!(chunk.as_ref(), payload);
+        drop(stream);
+
+        let snapshot = scheduler.diagnostics();
+        assert_eq!(snapshot.ranks[0].programs[0].in_flight_requests, 0);
+        assert_eq!(snapshot.ranks[0].programs[0].state, "active");
     }
 }
